@@ -1,0 +1,34 @@
+{
+  "name": "styrk",
+  "version": "1.0.0",
+  "description": "Styrk: ukens økt, med en heiagjeng.",
+  "scripts": {
+    "build": "vite build && node scripts/embed.mjs",
+    "dev": "npm run build && wrangler d1 migrations apply styrk --local && wrangler dev",
+    "test": "npm run build && vitest run",
+    "typecheck": "tsc",
+    "deploy": "npm run build && wrangler d1 migrations apply styrk --remote && wrangler deploy",
+    "vapid": "node scripts/vapid.mjs",
+    "admin-invite": "node scripts/admin-invite.mjs"
+  },
+  "license": "ISC",
+  "devDependencies": {
+    "@cloudflare/vitest-pool-workers": "^0.23.0",
+    "@cloudflare/workers-types": "^5.20261129.1",
+    "@preact/preset-vite": "^2.10.6",
+    "@vitest/runner": "^4.1.0",
+    "@vitest/snapshot": "^4.1.0",
+    "preact": "^11.2.0",
+    "typescript": "^5.9.0",
+    "vite": "^8.4.0",
+    "vite-plugin-singlefile": "^2.3.4",
+    "vitest": "^4.1.0",
+    "wrangler": "^4.169.1"
+  },
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@simplewebauthn/browser": "^13.3.0",
+    "@simplewebauthn/server": "^13.3.3"
+  }
+}

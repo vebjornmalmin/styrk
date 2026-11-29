@@ -1,0 +1,25 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "styrk",
+  "main": "worker/index.ts",
+  "compatibility_date": "2026-11-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  "observability": { "enabled": true },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "styrk",
+      "database_id": "f1bf7f44-8734-493d-bd95-0baa7aed3b2e",
+      "jurisdiction": "eu",
+      "migrations_dir": "migrations"
+    }
+  ],
+  // Reminders: Thursday and Sunday, 08:00 Oslo winter time (07:00 UTC).
+  "triggers": { "crons": ["0 7 * * THU", "0 7 * * SUN"] },
+  "vars": {
+    "INVITE_TTL_HOURS": "48",
+    "VAPID_PUBLIC_KEY": "BL4V413f5HGSX0p07WsKMciFFXaPqaPwd6GLZDcLJ_KrjfVLiIF_XKwZVWYYTXJ7wQUPRR8mFfGOV3OhJDXiQvQ"
+  }
+  // Secrets, set with `wrangler secret put`: VAPID_PRIVATE_JWK, VAPID_SUBJECT.
+}
