@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { chromium, webkit, type Browser, type Page } from "playwright-core";
 
-const base = "http://127.0.0.1:8797";
+const base = `http://127.0.0.1:${process.env.STYRK_MOBILE_PORT ?? 8797}`;
 const sizes = [{ width: 320, height: 568 }, { width: 360, height: 740 }, { width: 390, height: 844 }, { width: 568, height: 320 }, { width: 844, height: 390 }];
 
 async function fits(page: Page) {
@@ -557,6 +557,39 @@ for (const engine of [chromium, webkit]) {
       await page.getByText("Tur i skogen").waitFor();
       await page.getByText("Delt med Liv").waitFor();
       await page.close();
+    });
+
+    it("plans a change for next week without changing the participant's current workout", async () => {
+      const coach = await phone("Liv");
+      await coach.getByRole("link", {name: new RegExp(participant)}).tap();
+      await coach.getByText(/^Neste uke ·/).tap();
+      const upcoming = coach.locator("details").filter({hasText:"Neste uke ·"});
+      await coach.getByRole("combobox", {name:"Ukemål"}).selectOption("1");
+      await coach.getByLabel("Uker per nivå").fill("3");
+      await coach.getByLabel(/Tell uker totalt/).check();
+      await coach.getByText("Lagre mål fra mandag").tap();
+      await coach.getByText("Mål lagret fra mandag").waitFor();
+      await upcoming.getByRole("link", {name:/Ukens økt/}).tap();
+      await coach.getByLabel("Navn på økta").fill("Neste styrkeøkt");
+      const copy = coach.getByLabel("Kopier økt fra");
+      if (await copy.count()) {
+        await copy.selectOption({label:"Armer"});
+        await coach.getByText("Angre bytte").tap();
+      }
+      await coach.getByText("Lagre fra neste uke").tap();
+      await upcoming.getByRole("link", {name:/Neste styrkeøkt · Endret/}).waitFor();
+      expect(await coach.getByLabel("Uker per nivå").inputValue()).toBe("3");
+      expect(await coach.getByLabel(/Tell uker totalt/).isChecked()).toBe(true);
+      await fits(coach);
+      const page = await phone(participant);
+      await page.getByRole("heading", {name: new RegExp("Hei, " + participant)}).waitFor();
+      await page.getByText(/^Neste uke ·/).tap();
+      await page.locator("summary").filter({hasText:"Neste styrkeøkt"}).tap();
+      await page.getByText(/Øvelse 1 ·/).first().waitFor();
+      expect(await page.getByRole("link",{name:/Neste styrkeøkt/}).count()).toBe(0);
+      await fits(page);
+      await page.close();
+      await coach.close();
     });
   });
 }

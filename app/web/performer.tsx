@@ -5,6 +5,8 @@ import { ExerciseField, ExtraHistory, type Extra, toast, errorText, Failed, Head
 import { InstallCard, PushCard } from "./notify";
 
 interface Stats {
+  target: number;
+  cumulative: boolean;
   current: string;
   doneThisWeek: boolean;
   streak: number;
@@ -25,6 +27,9 @@ function encouragement(s: Stats) {
 }
 
 export interface Home {
+  nextWeek: string;
+  nextTarget: number;
+  next: {name:string; day:number; exercises:string[]}[];
   name: string;
   today: string;
   todayWeekday: number;
@@ -121,7 +126,7 @@ export function PerformerHome({ workout, userId, vapidKey, onUnread }: {
           </>
         ) : (
           <>
-            <p class="label">{multi ? `${h.others.filter(x => x.completedAt).length} av ${h.others.length + 1} økter gjort` : `Uke ${h.weekNumber}`}</p>
+            <p class="label">{s.doneThisWeek ? "Ukemål nådd · Valgfri økt" : multi ? `${h.others.filter(x => x.completedAt).length} av ${h.others.length + 1} økter gjort` : `Uke ${h.weekNumber}`}</p>
             <h2 style={{ fontSize: "2.125rem" }}>{h.session.name}</h2>
             <p class="muted">{checked ? checked + " av " : ""}{h.session.exercises.length} {h.session.exercises.length === 1 ? "øvelse" : "øvelser"}{checked ? " gjort" : ""}</p>
             <div class="days" aria-label={`Foreslått dag: ${WEEKDAYS[h.session.suggestedWeekday]}`}>
@@ -129,7 +134,7 @@ export function PerformerHome({ workout, userId, vapidKey, onUnread }: {
                 <div class={`${i === h.session!.suggestedWeekday ? "suggested" : ""} ${i === h.todayWeekday ? "today" : ""}`}>{d}</div>
               ))}
             </div>
-            <p>{dayHint(h)}</p>
+            {!s.doneThisWeek && <p>{dayHint(h)}</p>}
             <a class="btn yellow big" href={link} style={{ marginTop: "6px" }}>
               <Icon.play /> {finishing.some(f => f.sessionId === h.session?.id) ? "Se økta" : started ? "Fortsett økta" : "Start økta"}
             </a>
@@ -147,6 +152,14 @@ export function PerformerHome({ workout, userId, vapidKey, onUnread }: {
             </span>
           </a>)}
       </section>}
+      {!!h.next.length && <details class="card">
+        <summary>Neste uke · {longDate(h.nextWeek)}</summary>
+        <p class="small">Ukemål: {okter(h.nextTarget)}. Åpner mandag.</p>
+        {h.next.map(x => <details>
+          <summary>{WEEKDAYS[x.day]} · {x.name}</summary>
+          {x.exercises.map(e => <p class="small">{e}</p>)}
+        </details>)}
+      </details>}
       {h.latestMessage && (
         <details class="card bubble message" key={h.latestMessage.id} open={!h.latestMessage.read}>
           <summary>Fra {h.latestMessage.from} · {when(h.latestMessage.createdAt)}</summary>
@@ -165,12 +178,12 @@ export function PerformerHome({ workout, userId, vapidKey, onUnread }: {
             </h2>
             <span class="muted small">{uker(left)} igjen</span>
           </div>
-          <div class="segments" style={{ gridTemplateColumns: `repeat(${s.weeksPerLevel}, minmax(0, 1fr))` }} role="img" aria-label={`${s.progress} av ${s.weeksPerLevel} uker på rad`}>
+          <div class="segments" style={{ gridTemplateColumns: `repeat(${s.weeksPerLevel}, minmax(0, 1fr))` }} role="img" aria-label={`${s.progress} av ${s.weeksPerLevel} uker`}>
             {Array.from({ length: s.weeksPerLevel }, (_, i) => (
               <div class={i < s.progress ? "on" : i === s.progress ? "next" : ""} />
             ))}
           </div>
-          {!h.completedAt && <p class="muted small">{multi ? "Gjør alle øktene, så teller uka." : "Gjør ukens økt, så teller uka."}</p>}
+          {!h.completedAt && <p class="muted small">{s.doneThisWeek ? "Ukemålet er nådd!" : "Ukemål: " + okter(s.target)}</p>}
         </section>
       )}
 
@@ -419,23 +432,15 @@ export function LevelUp() {
   }
   return (
     <div class="celebrate">
-      <div class="medal" role="img" aria-label={`Nivå ${lvl.level}, ${uker(lvl.streak)} på rad`}>
+      <div class="medal" role="img" aria-label={`Nivå ${lvl.level}`}>
         <span class="label" style={{ color: "var(--ink)" }}>Nivå</span>
         <span class="big">{lvl.level}</span>
-        <span style={{ fontWeight: 700 }}>{uker(lvl.streak)} på rad</span>
+
       </div>
       <div class="center stack" style={{ gap: "6px" }}>
         <h1 style={{ fontSize: "2.125rem", marginTop: "6px" }}>Du er på nivå {lvl.level}!</h1>
-        <p style={{ fontSize: "1.0625rem", lineHeight: 1.4 }}>Du har trent hver uke i {uker(lvl.streak)}. Det er sånn man blir sterk.</p>
+        <p style={{ fontSize: "1.0625rem", lineHeight: 1.4 }}>Du nådde målet for neste nivå. Bra jobbet!</p>
       </div>
-      <section class="card teal stack" style={{ alignSelf: "stretch", gap: "6px" }}>
-        <p class="label">Dette har du fått til</p>
-        <ul style={{ margin: 0, paddingLeft: "20px", lineHeight: 1.6 }}>
-          <li>Ukemålet nådd {uker(lvl.streak)} på rad</li>
-          <li>Ikke én uke hoppet over</li>
-        </ul>
-      </section>
-      <p class="center" style={{ color: "#fce3d6" }}>Treningsplanen din fortsetter som før.</p>
       <a
         class="btn yellow big block"
         style={{ marginTop: "auto", boxShadow: "5px 5px 0 var(--ink)" }}
@@ -491,6 +496,7 @@ export function PerformerProgress() {
         <div class="segments" style={{gridTemplateColumns:`repeat(${data.plan.length}, 1fr)`}} aria-hidden="true">
           {data.plan.map((_, i) => <div class={i < finished ? "on" : ""} />)}
         </div>
+        <p>{s.doneThisWeek ? "Ukemålet er nådd!" : "Ukemål: " + okter(s.target)}</p>
         {next && <a class="btn" href={"#/p/session?session=" + next.id}><Icon.play />Neste økt · {next.name}</a>}
       </section>}
       {data.extraCount > 0 && <div class="stack">
@@ -525,7 +531,7 @@ export function PerformerProgress() {
             </div>
           ))}
         </div>
-        <p class="muted small">Nå ukemålet {uker(s.weeksPerLevel)} på rad for å gå opp ett nivå.</p>
+        <p class="muted small">Nå ukemålet {uker(s.weeksPerLevel)} {s.cumulative ? "til sammen" : "på rad"} for å gå opp ett nivå.</p>
       </section>
     </div>
   );

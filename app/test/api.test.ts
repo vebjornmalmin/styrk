@@ -493,6 +493,73 @@ describe("optional workouts", () => {
   });
 });
 
+it("switches plans on Oslo Monday without changing history or accepting future checkoffs", async () => {
+  const path = "/programs/" + ids.Mamma;
+  const detail = "/instructor/performers/" + ids.Mamma;
+  const sunday = "2026-12-20T22:59:00Z";
+  const monday = "2026-12-20T23:00:00Z";
+  const {revision, session, weeksPerLevel} = (await admin.get(path, sunday)).data;
+  const plan = path + "?week=2026-12-21";
+  const edit = {revision, sessionId:session.id, sessionName:"Ny styrke", suggestedWeekday:4,
+    weeksPerLevel, exercises:session.exercises.map((e: any) => ({...e, weight:"15 kg"}))};
+  expect((await other.req("PUT", plan, edit, {now:sunday})).status).toBe(403);
+  expect((await admin.req("PUT", plan, edit, {now:sunday})).status).toBe(200);
+  expect((await kari.req("PUT", plan, edit, {now:sunday})).status).toBe(409);
+  const next = (await admin.get(plan, sunday)).data.session;
+  expect(next.id).not.toBe(session.id);
+  const before = (await admin.get(detail, sunday)).data;
+  expect(before.history.map((r:any) => r.finished)).toEqual([1,1,0]);
+  expect(before.upcoming).toMatchObject([{name:"Ny styrke", changed:1}]);
+  expect((await mamma.get("/performer/home", sunday)).data.session.id).toBe(session.id);
+  expect((await mamma.post("/checkoffs", {exerciseId:next.exercises[0].id, done:true}, sunday)).status).toBe(404);
+  expect((await mamma.post("/completions", {sessionId:next.id}, sunday)).status).toBe(404);
+  expect((await admin.req("PUT", plan, edit, {now:monday})).status).toBe(400);
+  const after = (await mamma.get("/performer/home", monday)).data;
+  expect(after.session.id).toBe(next.id);
+  expect(after.session.exercises[0]).toMatchObject({weight:"15 kg",done:false});
+  expect(after.others).toEqual([]);
+  expect((await admin.get(detail,monday)).data.history.at(-1)).toMatchObject({planned:1,finished:1});
+  expect((await mamma.post("/completions", {sessionId:session.id}, monday)).status).toBe(404);
+});
+
+it("counts a choice of sessions, keeps prior goals and awards levels across a break only in cumulative mode", async () => {
+  const pid = ids.Mamma;
+  const path = "/programs/" + pid;
+  const sunday = "2026-12-27T09:00:00Z";
+  const week = "2026-12-28";
+  const now = week + "T12:00:00Z";
+  const program = (await admin.get(path, sunday)).data;
+  const put = (url:string, data:unknown) => admin.req("PUT", url, data, {now:sunday});
+  const goal = {revision:program.revision+1, target:1, weeks:3, cumulative:true};
+  const url = path + "/goal?week=" + week;
+  expect((await put(path+"?week="+week, {sessionId:"new",revision:program.revision, sessionName:"Valgfri dag",
+    weeksPerLevel:2, suggestedWeekday:3, exercises:[{name:"Knebøy"}]})).status).toBe(200);
+  expect((await put(url, {...goal,target:3})).status).toBe(400);
+  expect((await put(url, {...goal,weeks:0})).status).toBe(400);
+  expect((await other.req("PUT",url,goal,{now:sunday})).status).toBe(403);
+  expect((await put(url,goal)).status).toBe(200);
+  expect((await put(url,goal)).status).toBe(409);
+  const preview = (await mamma.get("/performer/home",sunday)).data;
+  expect(preview.next.map((s:any)=>s.name)).toContain("Valgfri dag");
+  expect(preview.nextTarget).toBe(1);
+  expect(preview.stats).toMatchObject({sessionCount:1,weeksPerLevel:2,cumulative:false});
+  const home = (await mamma.get("/performer/home",now)).data;
+  expect(home.stats).toMatchObject({sessionCount:2,target:1,weeksPerLevel:3,cumulative:true});
+  const finish = (sessionId:number, date:string) => mamma.post("/completions",{sessionId},date);
+  const first = (await finish(home.others[0].id,now)).data;
+  expect(first.stats).toMatchObject({doneThisWeek:true,streak:1});
+  const summary = (await admin.get("/instructor/overview",now)).data.performers.find((p:any)=>p.id===pid);
+  expect(summary).toMatchObject({doneThisWeek:true,planned:2,finished:1});
+  const second = (await finish(home.session.id,now)).data;
+  expect(second.stats.progress).toBe(first.stats.progress);
+  expect(second.leveledUp).toBeNull();
+  const later = (await finish(home.session.id,"2027-01-11T12:00:00Z")).data;
+  expect(later.stats.streak).toBe(1);
+  expect(later.leveledUp.level).toBe(3);
+  expect(later.stats.progress).toBe(0);
+  expect((await finish(home.others[0].id,"2027-01-11T13:00:00Z")).data.leveledUp).toBeNull();
+});
+
 describe("admin", () => {
   it("lists users for admins only and cannot remove itself", async () => {
     expect((await kari.get("/admin/users")).status).toBe(403);

@@ -101,11 +101,15 @@ export function Overview({ vapidKey, scroll, filter, setFilter }: { filter: stri
 }
 
 interface Detail {
+  goal: {revision:number; target:number|null; weeks:number; cumulative:number};
+  nextWeek: string;
+  upcoming: {id: number; name: string; day: number; changed: number}[];
+  history: {w: string; planned: number; finished: number}[];
   extras: Extra[];
   id: number;
   name: string;
   sessions: {id: number; name: string; day: number; done: boolean; checked: number; total: number}[];
-  stats: { current: string; streak: number; level: number; doneThisWeek: boolean; progress: number; weeksPerLevel: number };
+  stats: { target:number; current: string; streak: number; level: number; doneThisWeek: boolean; progress: number; weeksPerLevel: number };
   instructors: { id: number; name: string }[];
   exerciseCount: number;
   completions: {
@@ -135,6 +139,9 @@ export function PerformerDetail({ id, meId }: { id: string; meId: number }) {
   const thisWeek = completed.find(x => x.id === selected) ?? completed.find(x => !x.reactions.length) ?? completed[0];
   const target = d.sessions.find(s => s.id === thisWeek?.sessionId);
   const multi = d.sessions.length > 1;
+  const plan = `#/i/p/${id}/edit?week=${d.nextWeek}&session=`;
+  const total = d.history.reduce((n, x) => n + x.planned, 0);
+  const finished = d.history.reduce((n, x) => n + x.finished, 0);
   const others = d.instructors.filter((i) => i.id !== meId);
 
   const send = async () => {
@@ -170,6 +177,9 @@ export function PerformerDetail({ id, meId }: { id: string; meId: number }) {
 
       <section class="card teal stack" style={{ gap: "6px" }}>
         <p class="label">Denne uka</p>
+        <strong>{completed.length} av {d.sessions.length} økter fullført · Mål {d.stats.target}</strong>
+        <p>{d.stats.progress} av {uker(d.stats.weeksPerLevel)} mot neste nivå</p>
+        {d.sessions.filter(s => !s.done && s.checked).map(s => <p>{s.name} · {s.checked}/{s.total} huket av</p>)}
         {multi && d.sessions.map(s => <a class="btn on-teal" href={`#/i/p/${id}/edit?session=${s.id}`}>
           {s.done && <Icon.check />}{WEEKDAYS_SHORT[s.day]} · {s.name} <Icon.pencil />
         </a>)}
@@ -190,7 +200,7 @@ export function PerformerDetail({ id, meId }: { id: string; meId: number }) {
             ))}
           </>
         ) : (
-          <p>Ikke gjort ennå. Uka varer til søndag.</p>
+          <p>{d.completions.length ? "Siste økt " + when(d.completions[0].at) : "Ingen økter registrert ennå."}</p>
         )}
       </section>
 
@@ -211,6 +221,48 @@ export function PerformerDetail({ id, meId }: { id: string; meId: number }) {
         </section>
       )}
 
+      {total > 0 && <section class="card stack">
+        <h2>{d.history.length === 1 ? "Forrige uke" : "Siste " + uker(d.history.length)}</h2>
+        <strong>{finished} av {total} planlagte økter · {Math.round(100 * finished / total)} %</strong>
+        <div class="wrap">
+          {d.history.map(x => <div class="center small">
+            <div>{x.w.slice(8)}.{x.w.slice(5,7)}</div>
+            <span class={x.finished === x.planned ? "pill" : "pill flat"} style={x.finished < x.planned ? {background:"var(--paper)"} : {}}>{x.finished}/{x.planned}</span>
+          </div>)}
+        </div>
+        <small>Avsluttede uker fra første registrerte økt. Datoene viser mandager.</small>
+      </section>}
+      {d.exerciseCount > 0 && <details class="card" open={d.upcoming.some(x => x.changed)}>
+        <summary>Neste uke · {d.nextWeek.slice(8)}.{d.nextWeek.slice(5,7)}</summary>
+        <div class="stack">
+        <form key={d.goal.revision} class="stack" onSubmit={async e => {
+          e.preventDefault();
+          const values = new FormData(e.currentTarget);
+          setBusy(true);
+          try {
+            await api.put(`/programs/${id}/goal?week=${d.nextWeek}`, {
+              revision:d.goal.revision, target:Number(values.get("target")), weeks:Number(values.get("weeks")), cumulative:values.has("sum")
+            });
+            toast("Mål lagret fra mandag");
+            await reload();
+          } catch (err) { toast(errorText(err)); }
+          finally { setBusy(false); }
+        }}>
+          <label>Ukemål<select class="input" name="target" value={Math.min(d.goal.target ?? 0,d.upcoming.length)}>
+            <option value="0">Alle planlagte økter</option>
+            {d.upcoming.map((_,i) => <option value={i+1}>{i+1} av {d.upcoming.length}</option>)}
+          </select></label>
+          <label>Uker per nivå<input class="input" type="number" inputMode="numeric" name="weeks" min="1" max="52" required defaultValue={d.goal.weeks} /></label>
+          <label class="row"><input type="checkbox" name="sum" defaultChecked={!!d.goal.cumulative} /> Tell uker totalt i stedet for på rad</label>
+          <button class="btn" disabled={busy}>Lagre mål fra mandag</button>
+        </form>
+        <p class="small">Trykk for å endre fra mandag. Denne uka beholdes.</p>
+        {d.upcoming.map(x => <a class="btn" href={plan + x.id}>
+          {WEEKDAYS_SHORT[x.day]} · {x.name}{!!x.changed && " · Endret"} <Icon.pencil />
+        </a>)}
+        {d.upcoming.length < 7 && <a class="btn dashed" href={plan + "new"}>Legg til fra neste uke</a>}
+        </div>
+      </details>}
       <ExtraHistory rows={d.extras} />
       {d.sessions.length < 7 && d.exerciseCount > 0 && <a class="btn dashed" href={`#/i/p/${id}/edit?session=new`}><Icon.plus /> Legg til økt</a>}
       <div class={multi ? "stack" : "grid2"} style={{ marginTop: "auto" }}>
@@ -231,6 +283,7 @@ interface Exercise {
 }
 
 interface Program {
+  choices: {id:string; name:string}[];
   revision: number;
   days: number[];
   performerName: string;
@@ -242,9 +295,12 @@ interface People {
   performers: { id: number; name: string; ready: number }[];
 }
 
-function CopyWorkout({ id, onCopy }: { id: string | null; onCopy: (session: NonNullable<Program["session"]>) => void }) {
-  const { data } = useData<People>("/instructor/people");
-  const sources = data?.performers.filter((p) => p.ready && String(p.id) !== id);
+function CopyWorkout({ id, empty, choices, onCopy }: {
+  id: string; empty: boolean; choices: {id:string; name:string}[];
+  onCopy: (session: NonNullable<Program["session"]>, samePlan: boolean) => void;
+}) {
+  const { data } = useData<People>(empty ? "/instructor/people" : null);
+  const sources = [...choices, ...(empty ? data?.performers.filter(p => p.ready && String(p.id) !== id) ?? [] : [])];
   const [loading, setLoading] = useState(false);
   const pending = useRef<AbortController | null>(null);
   useEffect(() => () => pending.current?.abort(), []);
@@ -257,7 +313,7 @@ function CopyWorkout({ id, onCopy }: { id: string | null; onCopy: (session: NonN
     try {
       const { session } = await api.get<Program>(`/programs/${source}`, signal);
       if (signal.aborted) return;
-      if (session?.exercises.length) onCopy(session);
+      if (session?.exercises.length) onCopy(session, source.includes("?"));
       else toast("Økta er tom");
     } catch (e) {
       if (!signal.aborted) toast(errorText(e));
@@ -268,7 +324,7 @@ function CopyWorkout({ id, onCopy }: { id: string | null; onCopy: (session: NonN
 
   return (
     <select class="input" aria-label="Kopier økt fra" disabled={loading} value=""
-      onChange={(e) => copy(e.currentTarget.value)}>
+      onChange={e => { copy(e.currentTarget.value); e.currentTarget.value = ""; }}>
       <option value="">{loading ? "Henter økt …" : "Kopier økt fra …"}</option>
       {sources.map((p) => <option value={p.id}>{p.name}</option>)}
     </select>
@@ -278,7 +334,6 @@ function CopyWorkout({ id, onCopy }: { id: string | null; onCopy: (session: NonN
 interface WorkoutForm {
   name: string;
   day: number;
-  weeks: number;
   exercises: Exercise[];
 }
 
@@ -297,7 +352,6 @@ function DraftChanges({ draft, saved }: { draft: WorkoutForm; saved: WorkoutForm
   }
   compare("Navn", draft.name, saved.name);
   compare("Dag", WEEKDAYS[draft.day], WEEKDAYS[saved.day]);
-  compare("Uker per nivå", String(draft.weeks), String(saved.weeks));
   for (let i = 0; i < Math.max(draft.exercises.length, saved.exercises.length); i++) {
     const a = draft.exercises[i], b = saved.exercises[i];
     const row = `Øvelse ${i + 1}`;
@@ -312,9 +366,11 @@ function DraftChanges({ draft, saved }: { draft: WorkoutForm; saved: WorkoutForm
   </> : <p>Utkastet og den lagrede økta er like.</p>;
 }
 
-export function EditSession({ id, owner, target }: { id: string; owner: number; target: string | null }) {
+export function EditSession({ id, owner, target, week }: { week: string | null; id: string; owner: number; target: string | null }) {
   const adding = target === "new";
-  const { data, error, reload } = useData<Program>(`/programs/${id}${target ? "?session=" + encodeURIComponent(target) : ""}`);
+  const path = `/programs/${id}`;
+  const start = week ? "?week=" + encodeURIComponent(week) : "";
+  const { data, error, reload } = useData<Program>(path + start + (target ? (week ? "&" : "?") + "session=" + encodeURIComponent(target) : ""));
   const [form, setForm] = useState<WorkoutForm | null>(null);
   const [conflict, setConflict] = useState<WorkoutForm | null>(null);
   const conflictPanel = useRef<HTMLDetailsElement>(null);
@@ -324,14 +380,13 @@ export function EditSession({ id, owner, target }: { id: string; owner: number; 
   const [editing, setEditing] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
 
-  const draftKey = `styrk-edit-${owner}-${id}` + (target ? "-" + target : "");
+  const draftKey = `styrk-edit-${owner}-${id}` + start + (target ? "-" + target : "");
   const [original, setOriginal] = useState<typeof form>(null);
   useEffect(() => {
     if (!data) return;
     const initial = {
       name: data.session?.name ?? (adding ? `Økt ${data.days.length + 1}` : "Ukens økt"),
       day: data.session?.suggestedWeekday ?? (adding ? WEEKDAYS.findIndex((_, i) => !data.days.includes(i)) : 1),
-      weeks: data.weeksPerLevel,
       exercises: data.session?.exercises.length ? data.session.exercises : [blankExercise()],
     };
     setOriginal(initial);
@@ -437,17 +492,17 @@ export function EditSession({ id, owner, target }: { id: string; owner: number; 
     flushDraft();
     setBusy(true);
     try {
-      await api.put(`/programs/${id}`, {
+      await api.put(path + start, {
         revision: data.revision,
         sessionId: adding ? "new" : data.session?.id,
         sessionName: form.name,
         suggestedWeekday: form.day,
-        weeksPerLevel: form.weeks,
+        weeksPerLevel: data.weeksPerLevel,
         exercises,
       });
       pendingDraft.current = null;
       sessionStorage.removeItem(draftKey);
-      toast("Lagret. Gjelder fra nå.");
+      toast(week ? "Lagret fra neste uke" : "Lagret. Gjelder fra nå.");
       history.back();
     } catch (e) {
       if (e instanceof ApiError && e.status === 409) await reload();
@@ -459,7 +514,7 @@ export function EditSession({ id, owner, target }: { id: string; owner: number; 
 
   return (
     <div class="screen">
-      <Header title={adding ? "Ny økt" : "Ukens økt"} back={`#/i/p/${id}`} sub={`for ${data.performerName}`} />
+      <Header title={week ? "Neste uke" : adding ? "Ny økt" : "Ukens økt"} back={`#/i/p/${id}`} sub={`for ${data.performerName}`} />
 
       {conflict && (
         <details ref={conflictPanel} class="card" open>
@@ -472,17 +527,11 @@ export function EditSession({ id, owner, target }: { id: string; owner: number; 
         if (!data.session?.exercises.length) setEditing(0);
       }}>Forkast utkast</button>}
       {renderUndo(-1)}
-      {empty && (
-        <CopyWorkout id={adding ? null : id} onCopy={(session) => {
-          setForm((current) => current === form ? {
-            ...current,
-            name: session.name,
-            day: adding ? current.day : session.suggestedWeekday,
-            exercises: session.exercises.map(({ name, dose, weight, howTo }) => ({ name, dose, weight, howTo })),
-          } : current);
-          setEditing(null);
-        }} />
-      )}
+      <CopyWorkout id={id} empty={empty} choices={data.choices} onCopy={(session, samePlan) => reversible({
+        ...form, name: samePlan && !empty ? form.name : session.name,
+        day: adding || samePlan ? form.day : session.suggestedWeekday,
+        exercises: session.exercises.map(({ id, ...exercise }) => exercise),
+      }, "Angre bytte")} />
       <div class="field">
         <label for="oktnavn">Navn på økta</label>
         <input id="oktnavn" class="input" maxLength={40} value={form.name} onInput={(e) => setForm({ ...form, name: (e.target as HTMLInputElement).value })} />
@@ -549,27 +598,19 @@ export function EditSession({ id, owner, target }: { id: string; owner: number; 
       {renderUndo(form.exercises.length)}
       <button class="btn dashed" disabled={form.exercises.length >= 20} onClick={add}><Icon.plus /> Legg til øvelse</button>
 
-      {!adding && <section class="card flat row level-settings">
-        <div class="grow">
-          <p style={{ fontWeight: 700 }}>Uker per nivå</p>
-          <p class="muted small">Uker på rad før neste nivå</p>
-        </div>
-        <button class="icon-btn square" aria-label="Færre uker" onClick={() => setForm({ ...form, weeks: Math.max(1, form.weeks - 1) })}>−</button>
-        <span aria-live="polite" style={{ minWidth: "32px", textAlign: "center", fontFamily: "var(--slab)", fontSize: "1.375rem" }}>{form.weeks}</span>
-        <button class="icon-btn square" aria-label="Flere uker" onClick={() => setForm({ ...form, weeks: Math.min(52, form.weeks + 1) })}>+</button>
-      </section>}
-      {adding && <p class="muted">Økta gjentas hver uke fra nå. Alle øktene teller for ukas mål.</p>}
-      <button class="btn primary big block" onClick={save} disabled={busy}>{busy ? "Lagrer …" : "Lagre"}</button>
+      {week && <p>Gjelder fra mandag {week.slice(8)}.{week.slice(5,7)} og gjentas ukentlig.</p>}
+      {!week && adding && <p class="muted">Økta gjentas hver uke fra nå.</p>}
+      <button class="btn primary big block" onClick={save} disabled={busy}>{busy ? "Lagrer …" : week ? "Lagre fra neste uke" : "Lagre"}</button>
       {data.session && data.days.length > 1 && <button class="btn ghost" disabled={busy} onClick={async () => {
-        if (!confirm("Fjerne denne økta fra ukeplanen? Tidligere uker beholdes.")) return;
+        if (!confirm(week ? "Fjerne økta fra neste uke?" : "Fjerne denne økta fra ukeplanen? Tidligere uker beholdes.")) return;
         setBusy(true);
         try {
-          await api.del(`/programs/${id}/sessions/${data.session!.id}?revision=${data.revision}`);
+          await api.del(`/programs/${id}/sessions/${data.session!.id}?revision=${data.revision}${start.replace("?", "&")}`);
           pendingDraft.current = null;
           sessionStorage.removeItem(draftKey);
           history.back();
         } catch (e) { toast(errorText(e)); setBusy(false); }
-      }}>Fjern fra ukeplanen</button>}
+      }}>{week ? "Fjern fra neste uke" : "Fjern fra ukeplanen"}</button>}
     </div>
   );
 }

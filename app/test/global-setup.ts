@@ -6,8 +6,8 @@ import type { TestProject } from "vitest/node";
 import { rmSync } from "node:fs";
 
 const mobile = process.env.STYRK_MOBILE === "1";
-const PORT = mobile ? 8797 : 8799;
-const STATE = mobile ? ".wrangler/mobile-state" : ".wrangler/test-state";
+const PORT = mobile ? Number(process.env.STYRK_MOBILE_PORT || 8797) : 8799;
+const STATE = mobile ? `.wrangler/mobile-state-${PORT}` : ".wrangler/test-state";
 let proc: ChildProcess | null = null;
 
 export async function setup(project: TestProject) {

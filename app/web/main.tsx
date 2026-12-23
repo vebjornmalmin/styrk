@@ -182,7 +182,7 @@ function App() {
       ...(isAdmin ? [{ href: "#/a", label: "Brukere", icon: Icon.shield }] : []),
       { href: "#/i/inbox", label: "Varsler", icon: Icon.bell, badge: unread },
     ];
-    if ((m = path.match(/^\/i\/p\/(\d+)\/edit$/))) (screen = <EditSession key={hash} target={query.get("session")}  id={m[1]} owner={user.id} />), (nav = []);
+    if ((m = path.match(/^\/i\/p\/(\d+)\/edit$/))) (screen = <EditSession week={query.get("week")} key={hash} target={query.get("session")}  id={m[1]} owner={user.id} />), (nav = []);
     else if ((m = path.match(/^\/i\/p\/(\d+)$/))) (screen = <PerformerDetail id={m[1]} meId={user.id} />), (nav = []);
     else if (path === "/i/message") (screen = <Message query={query} />), (nav = []);
     else if (path === "/i/invite") (screen = <InviteScreen roles={INSTRUCTOR_INVITE_ROLES} back="#/i" />), (nav = []);
