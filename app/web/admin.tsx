@@ -24,6 +24,7 @@ export function AdminUsers({ meId }: { meId: number }) {
     <div class="screen">
       <h1 class="title">Brukere</h1>
       <a class="btn primary block" href="#/a/invite">Inviter instruktør eller admin</a>
+      <a class="btn ghost block" href="#/a/alerts">Treningsvarsler for hele appen</a>
       {data.map((u) => (
         <div class="card flat stack" style={{ gap: "6px" }}>
           <div class="row" style={{ alignItems: "flex-start" }}>

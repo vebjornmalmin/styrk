@@ -484,6 +484,33 @@ describe("reminders, inbox and push", () => {
     await mamma.put(personal, off);
   });
 
+  it("lets only admins pause each alert across the app without resetting opt-ins", async () => {
+    const global = "/admin/training-alerts";
+    const personal = "/performer/training-alerts";
+    const trainer = "/instructor/training-alerts";
+    const both = { missedDay: true, emptyWeek: true };
+    const off = { missedDay: false, emptyWeek: false };
+    expect((await admin.get(global)).data).toEqual(both);
+    expect((await mamma.get(global)).status).toBe(403);
+    expect((await kari.put(global, off)).status).toBe(403);
+    await mamma.put(personal, both);
+    await kari.put(trainer, both);
+    try {
+      await admin.put(global, { ...both, missedDay: false });
+      expect(await reminders("2027-01-06")).toBe(0);
+      await admin.put(global, { ...both, emptyWeek: false });
+      expect(await reminders("2027-01-11")).toBe(0);
+      expect(await reminders("2027-01-06")).toBe(2);
+      expect((await mamma.get(personal)).data).toEqual(both);
+      await admin.put(global, both);
+      expect(await reminders("2027-01-11")).toBe(3);
+    } finally {
+      await admin.put(global, both);
+      await mamma.put(personal, off);
+      await kari.put(trainer, off);
+    }
+  });
+
   it("marks the inbox read", async () => {
     expect((await mamma.get("/notifications/latest")).data.unread).toBeGreaterThan(0);
     await mamma.post("/notifications/read");

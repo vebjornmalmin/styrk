@@ -140,7 +140,7 @@ async function logout() {
 type AlertRole = "performer" | "instructor";
 type AlertChoices = { missedDay: boolean; emptyWeek: boolean };
 
-function TrainingAlerts({ role }: { role: AlertRole }) {
+export function TrainingAlerts({ role }: { role: AlertRole | "admin" }) {
   const path = `/${role}/training-alerts`;
   const { data, error, reload, setData } = useData<AlertChoices>(path);
   const [saving, setSaving] = useState(false);
@@ -163,14 +163,24 @@ function TrainingAlerts({ role }: { role: AlertRole }) {
       {label}
     </label>
   );
-  return (
+  const admin = role === "admin";
+  const options = error ? <Failed error={error} retry={reload} /> : !data ? <Loading /> : <>
+    {choice("missedDay", admin ? "Dagen etter en ufullført økt" :
+      `Varsle meg dagen etter foreslått treningsdag hvis ${who} ikke har fullført økta.`)}
+    {choice("emptyWeek", admin ? "Mandag etter en uke uten registrert trening" :
+      `Varsle meg på mandag hvis ${who} ikke registrerte trening i forrige uke.`)}
+    <p class="muted small">Avkryssede øvelser og ekstraøkter teller også.</p>
+  </>;
+  return admin ? (
+    <div class="screen">
+      <Header title="Treningsvarsler" back="#/a" />
+      <p>Gjelder hele appen. Bare de som selv har valgt varselet, får det. Du kan sette varsler på pause uten å endre valgene deres.</p>
+      <div class="card flat alerts">{options}</div>
+    </div>
+  ) : (
     <details class="card flat alerts">
       <summary>Varsler om manglende trening</summary>
-      {error ? <Failed error={error} retry={reload} /> : !data ? <Loading /> : <>
-        {choice("missedDay", `Varsle meg dagen etter foreslått treningsdag hvis ${who} ikke har fullført økta.`)}
-        {choice("emptyWeek", `Varsle meg på mandag hvis ${who} ikke registrerte trening i forrige uke.`)}
-        <p class="muted small">Avkryssede øvelser og ekstraøkter teller også.</p>
-      </>}
+      {options}
     </details>
   );
 }

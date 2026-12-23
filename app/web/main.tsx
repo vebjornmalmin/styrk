@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import "./style.css";
 import { api, ApiError, positions, savedWorkout, SavedWorkout, transient, screens } from "./api";
 import { errorText, Icon, Loading, Nav, NavItem, Toaster } from "./ui";
-import { Inbox, refreshPush, registerServiceWorker } from "./notify";
+import { TrainingAlerts, Inbox, refreshPush, registerServiceWorker } from "./notify";
 import { LevelUp, PerformerHome, PerformerProgress, PerformerSession } from "./performer";
 import { EditSession, INSTRUCTOR_INVITE_ROLES, InviteScreen, Message, Overview, PerformerDetail } from "./instructor";
 import { ADMIN_INVITE_ROLES, AdminUsers } from "./admin";
@@ -175,6 +175,7 @@ function App() {
       { href: "#/i/inbox", label: "Varsler", icon: Icon.bell, badge: unread },
     ];
     if (path === "/a/invite") (screen = <InviteScreen roles={ADMIN_INVITE_ROLES} back="#/a" />), (nav = []);
+    else if (path === "/a/alerts") screen = <TrainingAlerts role="admin" />;
     else screen = <AdminUsers meId={user.id} />;
   } else if (isInstructor) {
     nav = [

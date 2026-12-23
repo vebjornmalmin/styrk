@@ -1382,10 +1382,13 @@ route("DELETE", "/admin/users/:id", "admin", async (c) => {
 
 // ---------------------------------------------------------------- notifications & push
 
-for (const role of ["performer", "instructor"] as const) {
+for (const role of ["performer", "instructor", "admin"] as const) {
   const path = `/${role}/training-alerts`;
   route("GET", path, role, async (c) => {
-    const row = await first<{ missed_day: number; empty_week: number }>(c,
+    type Settings = { missed_day: number; empty_week: number };
+    const row = role === "admin"
+      ? await first<Settings>(c, "SELECT missed_day, empty_week FROM training_alert_settings WHERE id=1")
+      : await first<Settings>(c,
       "SELECT missed_day, empty_week FROM training_alerts WHERE user_id=? AND role=?", c.user!.id, role);
     return { missedDay: !!row?.missed_day, emptyWeek: !!row?.empty_week };
   });
@@ -1396,7 +1399,10 @@ for (const role of ["performer", "instructor"] as const) {
       throw new HttpError(400, "Ugyldige varselvalg");
     }
     const { missedDay, emptyWeek } = prefs;
-    await run(c, `INSERT INTO training_alerts(user_id, role, missed_day, empty_week) VALUES (?,?,?,?)
+    if (role === "admin") {
+      await run(c, "UPDATE training_alert_settings SET missed_day=?, empty_week=? WHERE id=1",
+        Number(missedDay), Number(emptyWeek));
+    } else await run(c, `INSERT INTO training_alerts(user_id, role, missed_day, empty_week) VALUES (?,?,?,?)
       ON CONFLICT(user_id, role) DO UPDATE SET missed_day=excluded.missed_day, empty_week=excluded.empty_week`,
       c.user!.id, role, Number(missedDay), Number(emptyWeek));
     return { missedDay, emptyWeek };
@@ -1537,10 +1543,12 @@ async function sendTrainingAlerts(env: Env, now: Date) {
       JOIN group_members gp ON gp.user_id=p.pid AND gp.kind='performer'
       JOIN group_members gi ON gi.group_id=gp.group_id AND gi.kind='instructor'
     ), due AS (
-      SELECT recipient, p.pid, p.name, a.role='performer' AS own, p.empty AND a.empty_week AS weekly
+      SELECT recipient, p.pid, p.name, a.role='performer' AS own, p.empty AND a.empty_week AND settings.empty_week AS weekly
       FROM recipients r JOIN pending p ON p.pid=r.pid
       JOIN training_alerts a ON a.user_id=r.recipient AND a.role=r.role
-      WHERE (p.missed AND a.missed_day) OR (p.empty AND a.empty_week)
+      JOIN training_alert_settings settings ON settings.id=1
+      WHERE (p.missed AND a.missed_day AND settings.missed_day)
+         OR (p.empty AND a.empty_week AND settings.empty_week)
     )
     INSERT INTO notifications(user_id, kind, title, body, link, created_at, training_event)
     SELECT recipient, CASE WHEN weekly THEN 'empty_week' ELSE 'missed_day' END,
