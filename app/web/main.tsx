@@ -166,7 +166,7 @@ function App() {
     if (path === "/p/session") (screen = <PerformerSession key={hash} selected={Number(query.get("session"))} userId={user.id} workout={workout} />), (nav = []);
     else if (path === "/p/level") return <LevelUp />;
     else if (path === "/p/progress") screen = <PerformerProgress />;
-    else if (path === "/p/inbox") screen = <Inbox vapidKey={vapid} onRead={() => updateUnread(0)} name={user.name} />;
+    else if (path === "/p/inbox") screen = <Inbox role="performer" vapidKey={vapid} onRead={() => updateUnread(0)} name={user.name} />;
     else screen = <PerformerHome workout={workout} userId={user.id} vapidKey={vapid} onUnread={updateUnread} />;
   } else if (area === "a" && isAdmin) {
     nav = [
@@ -186,7 +186,7 @@ function App() {
     else if ((m = path.match(/^\/i\/p\/(\d+)$/))) (screen = <PerformerDetail id={m[1]} meId={user.id} />), (nav = []);
     else if (path === "/i/message") (screen = <Message query={query} />), (nav = []);
     else if (path === "/i/invite") (screen = <InviteScreen roles={INSTRUCTOR_INVITE_ROLES} back="#/i" />), (nav = []);
-    else if (path === "/i/inbox") screen = <Inbox vapidKey={vapid} onRead={() => updateUnread(0)} name={user.name} />;
+    else if (path === "/i/inbox") screen = <Inbox role="instructor" vapidKey={vapid} onRead={() => updateUnread(0)} name={user.name} />;
     else screen = <Overview key={user.id} vapidKey={vapid} scroll={overviewScroll} filter={filter} setFilter={setFilter} />;
   } else if (isPerformer) {
     location.hash = "#/p";

@@ -984,8 +984,8 @@ route("POST", "/performer/extra", "performer", async (c) => {
   const note = text(b.note, 240, "Notat", false);
   const trainer = b.trainer ? int(b.trainer, "Trener") : null;
   if (trainer && !(await instructorsOf(c, me)).some((t) => t.id === trainer)) throw new HttpError(403, "Ukjent trener");
-  const writes = [c.env.DB.prepare("INSERT INTO extra_workouts (performer_id, trainer_id, activity, note) VALUES (?, ?, ?, ?)")
-    .bind(me, trainer, activity, note)];
+  const writes = [c.env.DB.prepare("INSERT INTO extra_workouts (performer_id, trainer_id, activity, note, created_at) VALUES (?, ?, ?, ?, ?)")
+    .bind(me, trainer, activity, note, c.now.toISOString().replace("T", " ").slice(0, 19))];
   if (trainer) writes.push(c.env.DB.prepare(
     "INSERT INTO notifications (user_id, kind, title, body, link) VALUES (?, 'completion', ?, ?, ?)"
   ).bind(trainer, `${c.user!.name} har logget en ekstraøkt`, activity, `#/i/p/${me}`));
@@ -1382,6 +1382,27 @@ route("DELETE", "/admin/users/:id", "admin", async (c) => {
 
 // ---------------------------------------------------------------- notifications & push
 
+for (const role of ["performer", "instructor"] as const) {
+  const path = `/${role}/training-alerts`;
+  route("GET", path, role, async (c) => {
+    const row = await first<{ missed_day: number; empty_week: number }>(c,
+      "SELECT missed_day, empty_week FROM training_alerts WHERE user_id=? AND role=?", c.user!.id, role);
+    return { missedDay: !!row?.missed_day, emptyWeek: !!row?.empty_week };
+  });
+
+  route("PUT", path, role, async (c) => {
+    const prefs = await body<{ missedDay: boolean; emptyWeek: boolean }>(c);
+    if (typeof prefs?.missedDay !== "boolean" || typeof prefs.emptyWeek !== "boolean") {
+      throw new HttpError(400, "Ugyldige varselvalg");
+    }
+    const { missedDay, emptyWeek } = prefs;
+    await run(c, `INSERT INTO training_alerts(user_id, role, missed_day, empty_week) VALUES (?,?,?,?)
+      ON CONFLICT(user_id, role) DO UPDATE SET missed_day=excluded.missed_day, empty_week=excluded.empty_week`,
+      c.user!.id, role, Number(missedDay), Number(emptyWeek));
+    return { missedDay, emptyWeek };
+  });
+}
+
 route("GET", "/notifications", "user", async (c) => {
   return all<any>(
     c,
@@ -1479,6 +1500,64 @@ route("GET", "/photos/:id", "user", async (c) => {
 
 // ---------------------------------------------------------------- reminders (cron)
 
+// Oslo midnight is 22:00 or 23:00 UTC the previous day, including DST weeks.
+function osloMidnight(date: string) {
+  const previous = addDays(date, -1);
+  const summer = osloToday(new Date(previous + "T22:00:00Z")).ymd === date;
+  return previous + (summer ? " 22:00:00" : " 23:00:00");
+}
+
+async function sendTrainingAlerts(env: Env, now: Date) {
+  const { ymd, weekday } = osloToday(now);
+  const yesterday = addDays(ymd, -1);
+  const day = (weekday + 6) % 7;
+  const week = addDays(yesterday, -day);
+  // On Monday a weekly alert takes precedence over a missed Sunday session.
+  // Check preferences and record delivery together so retries only push new rows.
+  const inserted = await env.DB.prepare(`
+    WITH pending AS (
+      SELECT p.performer_id AS pid, u.name,
+        MAX(s.suggested_weekday = ?1) AS missed,
+        (?1 = 6
+          AND NOT EXISTS (SELECT 1 FROM completions WHERE performer_id=u.id AND week_start=?2)
+          AND NOT EXISTS (SELECT 1 FROM checkoffs WHERE performer_id=u.id AND week_start=?2)
+          AND NOT EXISTS (SELECT 1 FROM extra_workouts WHERE performer_id=u.id
+                          AND created_at >= ?3 AND created_at < ?4)) AS empty
+      FROM programs p JOIN users u ON u.id=p.performer_id
+      JOIN sessions s ON s.program_id=p.id
+      WHERE u.planning=0 AND ${active(week)}
+        AND EXISTS (SELECT 1 FROM exercises WHERE session_id=s.id)
+        AND NOT EXISTS (SELECT 1 FROM reached_weeks WHERE performer_id=u.id AND week_start=?2)
+        AND NOT EXISTS (SELECT 1 FROM completions WHERE performer_id=u.id AND session_id=s.id AND week_start=?2)
+      GROUP BY p.performer_id
+    ), recipients AS (
+      SELECT pid, pid AS recipient, 'performer' AS role FROM pending
+      UNION
+      SELECT p.pid, gi.user_id, 'instructor' FROM pending p
+      JOIN group_members gp ON gp.user_id=p.pid AND gp.kind='performer'
+      JOIN group_members gi ON gi.group_id=gp.group_id AND gi.kind='instructor'
+    ), due AS (
+      SELECT recipient, p.pid, p.name, a.role='performer' AS own, p.empty AND a.empty_week AS weekly
+      FROM recipients r JOIN pending p ON p.pid=r.pid
+      JOIN training_alerts a ON a.user_id=r.recipient AND a.role=r.role
+      WHERE (p.missed AND a.missed_day) OR (p.empty AND a.empty_week)
+    )
+    INSERT INTO notifications(user_id, kind, title, body, link, created_at, training_event)
+    SELECT recipient, CASE WHEN weekly THEN 'empty_week' ELSE 'missed_day' END,
+      CASE WHEN weekly THEN 'Ingen trening registrert i forrige uke'
+           ELSE 'Foreslått treningsdag er passert' END,
+      CASE WHEN weekly THEN (CASE WHEN own THEN 'Du' ELSE name END) || ' har ikke registrert trening i uke ' || ?5 || '.'
+           ELSE (CASE WHEN own THEN 'Du' ELSE name END) || ' har ikke fullført gårsdagens økt.' END,
+      CASE WHEN own THEN '#/p' ELSE '#/i/p/' || pid END, ?6, pid || '/' || ?7
+    FROM due WHERE true ON CONFLICT DO NOTHING RETURNING user_id
+  `).bind(day, week, osloMidnight(week), osloMidnight(addDays(week, 7)), weekNumber(week),
+    now.toISOString().replace("T", " ").slice(0, 19), yesterday).all<{ user_id: number }>();
+  const ids = [...new Set(inserted.results.map(row => row.user_id))];
+  // Stay within D1’s bound parameter limit for larger groups.
+  for (let i = 0; i < ids.length; i += 100) await pushInbox(env, null, ids.slice(i, i + 100));
+  return inserted.results.length;
+}
+
 export async function sendReminders(env: Env, now: Date) {
   const w = weekStart(now);
   const { weekday } = osloToday(now);
@@ -1505,5 +1584,5 @@ export async function sendReminders(env: Env, now: Date) {
     link: "#/p",
     at: now,
   });
-  return due.length;
+  return due.length + await sendTrainingAlerts(env, now);
 }

@@ -137,7 +137,45 @@ async function logout() {
   location.replace("/");
 }
 
-export function Inbox({ onRead, vapidKey, name }: { onRead: () => void; vapidKey: string | null; name: string }) {
+type AlertRole = "performer" | "instructor";
+type AlertChoices = { missedDay: boolean; emptyWeek: boolean };
+
+function TrainingAlerts({ role }: { role: AlertRole }) {
+  const path = `/${role}/training-alerts`;
+  const { data, error, reload, setData } = useData<AlertChoices>(path);
+  const [saving, setSaving] = useState(false);
+  const who = role === "performer" ? "jeg" : "en deltaker";
+  async function toggle(key: keyof AlertChoices) {
+    if (!data || saving) return;
+    setSaving(true);
+    try {
+      setData(await api.put<AlertChoices>(path, { ...data, [key]: !data[key] }));
+    } catch (e) {
+      toast(errorText(e));
+    } finally {
+      setSaving(false);
+    }
+  }
+  const choice = (key: keyof AlertChoices, label: string) => (
+    <label class="row">
+      <input type="checkbox"
+        checked={!!data?.[key]} disabled={saving} onChange={() => toggle(key)} />
+      {label}
+    </label>
+  );
+  return (
+    <details class="card flat alerts">
+      <summary>Varsler om manglende trening</summary>
+      {error ? <Failed error={error} retry={reload} /> : !data ? <Loading /> : <>
+        {choice("missedDay", `Varsle meg dagen etter foreslått treningsdag hvis ${who} ikke har fullført økta.`)}
+        {choice("emptyWeek", `Varsle meg på mandag hvis ${who} ikke registrerte trening i forrige uke.`)}
+        <p class="muted small">Avkryssede øvelser og ekstraøkter teller også.</p>
+      </>}
+    </details>
+  );
+}
+
+export function Inbox({ role, onRead, vapidKey, name }: { role: AlertRole; onRead: () => void; vapidKey: string | null; name: string }) {
   const { data, error, reload } = useData<Note[]>("/notifications");
   useEffect(() => {
     if (data && data.some((n) => !n.readAt)) {
@@ -169,6 +207,7 @@ export function Inbox({ onRead, vapidKey, name }: { onRead: () => void; vapidKey
     <div class="screen">
       <h1 class="title">Varsler</h1>
       <PushCard inbox vapidKey={vapidKey} text="Få beskjed på telefonen når noe nytt skjer." />
+      <TrainingAlerts key={role} role={role} />
       {!data.length && <p class="muted">Ingen varsler ennå.</p>}
       {!!fresh.length && <p class="label muted">Nye</p>}
       {fresh.map((n) => item(n, true))}
