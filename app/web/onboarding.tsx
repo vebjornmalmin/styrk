@@ -137,7 +137,8 @@ const NoPasskeys = () => (
 );
 
 export function InviteRedeem({ code }: { code: string }) {
-  const [info, setInfo] = useState<{ role: string; roleWord: string; name: string; inviter: string | null } | null>(null);
+  const [info, setInfo] = useState<{ role: string; roleWord: string; account?: string; name: string; inviter: string | null } | null>(null);
+  const [mode, setMode] = useState<"login" | "new" | null>(null);
   const [fatal, setFatal] = useState<string | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const [name, setName] = useState("");
@@ -155,7 +156,7 @@ export function InviteRedeem({ code }: { code: string }) {
     );
     return () => controller.abort();
   }, [code]);
-  const { prepared, error, refresh } = usePrepared(() => api.post("/auth/register/options", { code }), !!info);
+  const { prepared, error, refresh } = usePrepared(() => api.post("/auth/register/options", { code }), !!info && (info.role !== "coinstructor" || mode === "new"));
 
   if (fatal) return <Shell><p style={{ fontWeight: 600 }}>{fatal}</p></Shell>;
   if (!info) return <Loading />;
@@ -187,6 +188,33 @@ export function InviteRedeem({ code }: { code: string }) {
         <OpenInBrowser onTry={() => setTryHere(true)} />
       </Shell>
     );
+  }
+
+  if (info.role === "coinstructor" && mode !== "new") {
+    if (mode === "login") return <Login onDone={() => location.reload()} />;
+    const accept = async () => {
+      if (!info.account) return setMode("login");
+      setBusy(true);
+      try {
+        await api.post("/invites/accept", {code});
+        location.replace("/#/i");
+      } catch (e) {
+        setProblem(errorText(e));
+        setBusy(false);
+      }
+    };
+    return <Shell>
+      <h2>Invitasjon fra {info.inviter}</h2>
+      <p>Som koinstruktør kan du se og endre planene i gruppen til {info.inviter}.</p>
+      {problem && <div class="error">{problem}</div>}
+      <button class="btn primary" disabled={busy} onClick={accept}>
+        {info.account ? "Bli med som " + info.account : "Logg inn med eksisterende konto"}
+      </button>
+      <button class="btn" disabled={busy} onClick={() => setMode(info.account ? "login" : "new")}>
+        {info.account ? "Bytt konto" : "Opprett ny konto"}
+      </button>
+      <a href="/">Til forsiden</a>
+    </Shell>;
   }
 
   return (

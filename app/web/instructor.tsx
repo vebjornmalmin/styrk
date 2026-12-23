@@ -766,6 +766,41 @@ export function NewPhoneLink({ userId, name, plan }: { userId: number; name: str
   );
 }
 
+function TrainerCodes() {
+  const {data, reload} = useData<{name:string}[]>("/instructor/team");
+  const [mine, setMine] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  async function submit(generate = false) {
+    setBusy(true);
+    try {
+      if (generate) {
+        setMine((await api.post<{code:string}>("/instructor/code")).code);
+        return;
+      }
+      const code = prompt("Trenerkode")?.trim();
+      if (!code) return;
+      const path = "/instructor/team";
+      const {name} = await api.post<{name:string}>(path, {code});
+      if (!confirm(`Legg til ${name} som koinstruktør?`)) return;
+      await api.post(path, {code, confirm:true});
+      reload();
+      toast(name + " er lagt til");
+    } catch (e) {
+      toast(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <section class="card stack">
+    {!!data?.length && <p>Koinstruktører: {data.map(t => t.name).join(", ")}</p>}
+    <button class="btn primary" disabled={busy} onClick={() => submit()}>Finn trener med kode</button>
+    {mine && <p><b>{mine}</b><br/>Del én gang innen 24 timer.</p>}
+    <button class="btn" disabled={busy} onClick={() => submit(true)}>{mine ? "Lag ny kode" : "Lag min trenerkode"}</button>
+  </section>;
+}
+
 export function InviteScreen({ roles, back }: { roles: { id: string; label: string; help: string }[]; back: string }) {
   const { data: list, reload } = useData<Invite[]>("/invites");
   const [role, setRole] = useState(roles[0].id);
@@ -816,6 +851,7 @@ export function InviteScreen({ roles, back }: { roles: { id: string; label: stri
         </div>
       )}
       <p class="muted small">{current.help}</p>
+      {role === "coinstructor" && <TrainerCodes />}
       <div class="field">
         <label for="navn">Hva heter personen?</label>
         <input id="navn" class="input" maxLength={60} value={name} onInput={(e) => setName((e.target as HTMLInputElement).value)} />

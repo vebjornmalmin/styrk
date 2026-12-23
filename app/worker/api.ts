@@ -165,7 +165,9 @@ async function instructorsOf(c: Ctx, performerId: number): Promise<{ id: number;
 async function myGroupId(c: Ctx): Promise<number> {
   const g = await first<{ group_id: number }>(
     c,
-    "SELECT group_id FROM group_members WHERE user_id = ? AND kind = 'instructor' ORDER BY group_id LIMIT 1",
+    `SELECT group_id FROM group_members m WHERE user_id = ? AND kind = 'instructor'
+     AND NOT EXISTS (SELECT 1 FROM secondary_groups s WHERE s.group_id=m.group_id AND s.user_id=m.user_id)
+     ORDER BY group_id LIMIT 1`,
     c.user!.id,
   );
   if (g) return g.group_id;
@@ -437,7 +439,7 @@ function inviteProblem(inv: any, now: Date): string | null {
 
 const INVITE_SQL = `SELECT i.*, u.name AS inviter FROM invitations i LEFT JOIN users u ON u.id = i.invited_by`;
 
-async function findInvite(c: Ctx, code: string) {
+async function checkAttempts(c: Ctx) {
   const hourAgo = new Date(c.now.getTime() - 3600_000).toISOString().replace("T", " ").slice(0, 19);
   const tries = (await first<{ n: number }>(
     c,
@@ -446,7 +448,10 @@ async function findInvite(c: Ctx, code: string) {
     hourAgo,
   ))!.n;
   if (tries >= 10) throw new HttpError(429, "For mange forsøk. Prøv igjen om en time.");
+}
 
+async function findInvite(c: Ctx, code: string) {
+  await checkAttempts(c);
   const inv = await first<any>(c, `${INVITE_SQL} WHERE code_hash = ?`, await hashCode(code));
   const reason = inviteProblem(inv, c.now);
   if (reason) {
@@ -456,9 +461,74 @@ async function findInvite(c: Ctx, code: string) {
   return inv;
 }
 
+route("POST", "/instructor/code", "instructor", async c => {
+  const code = newCode().slice(0, 14);
+  await run(c, `INSERT INTO trainer_codes VALUES (?,?,?) ON CONFLICT(user_id)
+    DO UPDATE SET code_hash=excluded.code_hash, expires_at=excluded.expires_at`,
+    c.user!.id, await hashCode(code), new Date(c.now.getTime() + 86400000).toISOString());
+  return { code };
+});
+
+route("GET", "/instructor/team", "instructor", async c => {
+  return all(c, `SELECT u.name FROM group_members m JOIN users u ON u.id=m.user_id
+    WHERE m.group_id=? AND m.kind='instructor' AND m.user_id<>? ORDER BY u.name`,
+    await myGroupId(c), c.user!.id);
+});
+
+// Consume the credential and grant access in one transaction. Only the
+// successful claim can insert a membership, even for simultaneous requests.
+async function connectTrainer(c: Ctx, group: number, user: number, claim: D1PreparedStatement) {
+  const db = c.env.DB;
+  if (await first(c, "SELECT 1 FROM group_members WHERE group_id=? AND user_id=?", group, user))
+    throw new HttpError(409, "Denne brukeren er allerede i gruppen.");
+  const [result] = await db.batch([
+    claim,
+    db.prepare("INSERT INTO group_members SELECT ?,?,'instructor' WHERE changes()=1").bind(group, user),
+    db.prepare("INSERT INTO secondary_groups SELECT ?,? WHERE changes()=1").bind(group, user),
+    db.prepare("INSERT OR IGNORE INTO user_roles SELECT ?,'instructor' WHERE changes()=1").bind(user),
+  ]);
+  if (!result.meta.changes) throw new HttpError(410, "Koden er ikke lenger gyldig.");
+}
+
+route("POST", "/instructor/team", "instructor", async c => {
+  const { code, confirm } = await body<{code:string; confirm?:boolean}>(c);
+  await checkAttempts(c);
+  const hash = await hashCode(text(code, 24, "Kode"));
+  const now = c.now.toISOString();
+  const trainer = await first<{id:number; name:string}>(c, `SELECT u.id,u.name FROM trainer_codes t
+    JOIN users u ON u.id=t.user_id JOIN user_roles r ON r.user_id=u.id AND r.role='instructor'
+    WHERE t.code_hash=? AND t.expires_at>?`, hash, now);
+  if (!trainer) {
+    await run(c, "INSERT INTO invite_attempts (ip) VALUES (?)", c.ip);
+    throw new HttpError(410, "Trenerkoden er ugyldig eller utløpt.");
+  }
+  if (trainer.id === c.user!.id) throw new HttpError(400, "Du kan ikke legge til deg selv.");
+  if (confirm === true) {
+    await connectTrainer(c, await myGroupId(c), trainer.id,
+      c.env.DB.prepare("DELETE FROM trainer_codes WHERE user_id=? AND code_hash=? AND expires_at>?")
+        .bind(trainer.id, hash, now));
+    await notify(c.env, c.exec, [trainer.id], {kind:"invite", title:"Ny gruppe",
+      body:`${c.user!.name} har lagt deg til som koinstruktør.`, link:"#/i"});
+  }
+  return {name:trainer.name};
+});
+
+route("POST", "/invites/accept", "user", async c => {
+  const { code } = await body<{code:string}>(c);
+  const inv = await findInvite(c, text(code, 64, "Kode"));
+  if (inv.for_user || inv.role !== "coinstructor" || !inv.group_id || inv.invited_by === c.user!.id)
+    throw new HttpError(403, "Du kan ikke bruke denne invitasjonen.");
+  const now = c.now.toISOString();
+  await connectTrainer(c, inv.group_id, c.user!.id,
+    c.env.DB.prepare(`UPDATE invitations SET used_at=?,used_by=? WHERE id=? AND used_at IS NULL
+      AND revoked_at IS NULL AND expires_at>?`).bind(now, c.user!.id, inv.id, now));
+  await notifyJoined(c, inv, c.user!.id, c.user!.name);
+  return {ok:true};
+});
+
 route("GET", "/invites/check/:code", "public", async (c) => {
   const inv = await findInvite(c, decodeURIComponent(c.params[0]));
-  return { role: inv.role, roleWord: ROLE_WORD[inv.role], name: inv.name, inviter: inv.inviter ?? null };
+  return { role: inv.role, roleWord: ROLE_WORD[inv.role], account: c.user?.name, name: inv.name, inviter: inv.inviter ?? null };
 });
 
 // A new-phone link for someone already in the app. Admins can make one for

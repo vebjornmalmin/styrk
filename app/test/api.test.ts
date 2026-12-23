@@ -642,3 +642,49 @@ declare module "vitest" {
     adminCode: string;
   }
 }
+
+describe("existing trainer accounts", () => {
+  async function trainer(name: string) {
+    const user = new Person();
+    const invite = await admin.post("/invites", {role:"instructor", name});
+    expect((await user.join(invite.data.code, name)).status).toBe(200);
+    return user;
+  }
+
+  it("previews a trainer by secret code and grants one-way access only on confirmation", async () => {
+    const guest = await trainer("Mona");
+    expect((await mamma.post("/instructor/code")).status).toBe(403);
+    const expired = (await guest.post("/instructor/code", {}, WEEK1)).data;
+    expect((await admin.post("/instructor/team", expired, WEEK2)).status).toBe(410);
+    const old = (await guest.post("/instructor/code")).data;
+    const {code} = (await guest.post("/instructor/code")).data;
+    expect((await admin.post("/instructor/team", old)).status).toBe(410);
+    expect((await guest.post("/instructor/team", {code})).status).toBe(400);
+    expect((await admin.post("/instructor/team", {code:code.toLowerCase().replaceAll("-", "")})).data.name).toBe("Mona");
+    const path = "/instructor/performers/" + mamma.id;
+    expect((await guest.get(path)).status).toBe(403);
+    expect((await admin.post("/instructor/team", {code, confirm:true})).status).toBe(200);
+    expect((await guest.get(path)).status).toBe(200);
+    expect((await admin.get("/instructor/team")).data).toContainEqual({name:"Mona"});
+    expect((await admin.post("/instructor/team", {code, confirm:true})).status).toBe(410);
+    const privateInvite = await guest.post("/invites", {role:"performer", name:"Ola"});
+    const ola = new Person();
+    await ola.join(privateInvite.data.code, "Ola");
+    expect((await admin.get("/instructor/performers/" + ola.id)).status).toBe(403);
+  });
+
+  it("accepts a co-instructor invitation once using the original account and passkey", async () => {
+    const guest = await trainer("Per");
+    const {code} = (await admin.post("/invites", {role:"coinstructor", name:"P"})).data;
+    expect((await stranger.post("/invites/accept", {code})).status).toBe(401);
+    expect((await admin.post("/invites/accept", {code})).status).toBe(403);
+    expect((await guest.get("/invites/check/" + code)).data.account).toBe("Per");
+    expect((await guest.post("/invites/accept", {code})).status).toBe(200);
+    expect((await guest.post("/invites/accept", {code})).status).toBe(410);
+    expect((await guest.login()).status).toBe(200);
+    expect((await guest.get("/me")).data.user.id).toBe(guest.id);
+    expect((await guest.get("/instructor/performers/" + mamma.id)).status).toBe(200);
+    const wrong = await admin.post("/invites", {role:"admin", name:"P"});
+    expect((await guest.post("/invites/accept", wrong.data)).status).toBe(403);
+  });
+});
