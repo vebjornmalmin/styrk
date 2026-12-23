@@ -1,10 +1,23 @@
+import { levelGoal, type Step } from "./levels";
 import type { useWorkout } from "./workout";
 import { api, positions, savePosition, planStorageFailed, type SavedWorkout } from "./api";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { ExerciseField, ExtraHistory, type Extra, toast, errorText, Failed, Header, Icon, Loading, okter, PhotoButton, uker, useData, when, WEEKDAYS, WEEKDAYS_SHORT } from "./ui";
 import { InstallCard, PushCard } from "./notify";
 
+function levelInfo(s: Stats) {
+  const goal = levelGoal(s.levelPlan, s.level);
+  const step = s.levelPlan[s.level-1];
+  const left = (goal || s.weeksPerLevel) - s.progress;
+  const title = <>
+    <strong>Nivå {s.level}{step?.name && " · " + step.name}</strong>
+    {step?.description && <p>{step.description}</p>}
+  </>;
+  return {goal, left, title};
+}
+
 interface Stats {
+  levelPlan: Step[];
   target: number;
   cumulative: boolean;
   current: string;
@@ -82,7 +95,7 @@ export function PerformerHome({ workout, userId, vapidKey, onUnread }: {
   const s = h.stats;
   const multi = h.others.length > 0;
   const link = multi ? "#/p/session?session=" + h.session?.id : "#/p/session";
-  const left = s.weeksPerLevel - s.progress;
+  const { goal, left, title } = levelInfo(s);
   const date = longDate(h.today);
   const pending = workout.changes?.week === s.current ? workout.changes : undefined;
   const count = (x: NonNullable<Home["session"]>) => x.exercises.filter(e => pending?.checks[e.id] ?? e.done).length;
@@ -176,13 +189,16 @@ export function PerformerHome({ workout, userId, vapidKey, onUnread }: {
             <h2 style={{ fontSize: "1.125rem" }}>
               {`Mot nivå ${s.level + 1}`}
             </h2>
-            <span class="muted small">{uker(left)} igjen</span>
+            <span class="muted small">{goal ? okter(left) : uker(left)} igjen</span>
           </div>
-          <div class="segments" style={{ gridTemplateColumns: `repeat(${s.weeksPerLevel}, minmax(0, 1fr))` }} role="img" aria-label={`${s.progress} av ${s.weeksPerLevel} uker`}>
+          {goal ? <>
+            {title}
+            <progress aria-label="Fullførte økter på nivået" style={{width:"100%"}} value={s.progress} max={goal} />
+          </> : <div class="segments" style={{ gridTemplateColumns: `repeat(${s.weeksPerLevel}, minmax(0, 1fr))` }} role="img" aria-label={`${s.progress} av ${s.weeksPerLevel} uker`}>
             {Array.from({ length: s.weeksPerLevel }, (_, i) => (
               <div class={i < s.progress ? "on" : i === s.progress ? "next" : ""} />
             ))}
-          </div>
+          </div>}
           {!h.completedAt && <p class="muted small">{s.doneThisWeek ? "Ukemålet er nådd!" : "Ukemål: " + okter(s.target)}</p>}
         </section>
       )}
@@ -470,7 +486,7 @@ export function PerformerProgress() {
     </div>
   );
   const shown = [s.level, s.level + 1, s.level + 2].map((l, i) => ({ l, got: i === 0 }));
-  const left = s.weeksPerLevel - s.progress;
+  const { goal, left, title } = levelInfo(s);
   const weeks = s.weeks.filter((w) => w.weekStart >= s.firstWeek);
   const doneWeeks = weeks.filter((w) => w.done).length;
   const next = data.plan.find(x => !x.done);
@@ -526,12 +542,19 @@ export function PerformerProgress() {
             <div>
               <div class={`lvl ${got ? "got" : ""}`} role="img" aria-label={`Nivå ${l}${got ? ", oppnådd" : ""}`}>{l}</div>
               <span class="small" style={{ fontWeight: 700 }}>
-                {got ? "Oppnådd" : i === 1 ? `${uker(left)} igjen` : `om ${uker(left + s.weeksPerLevel)}`}
+                {got ? "Oppnådd" : i === 1 ? `${goal ? okter(left) : uker(left)} igjen` : `om ${goal ? okter(left + levelGoal(s.levelPlan, s.level+1)) : uker(left + s.weeksPerLevel)}`}
               </span>
             </div>
           ))}
         </div>
-        <p class="muted small">Nå ukemålet {uker(s.weeksPerLevel)} {s.cumulative ? "til sammen" : "på rad"} for å gå opp ett nivå.</p>
+        {goal ? <>
+          {title}
+          <p>{s.progress} av {okter(goal)} fullført</p>
+          {s.levelPlan.slice(s.level).map((next, i) => <p class="small">
+            <strong>Nivå {s.level+i+1}{next.name && " · " + next.name}</strong> · {okter(next.sessions)}
+            {next.description && <><br />{next.description}</>}
+          </p>)}
+        </> : <p class="muted small">Nå ukemålet {uker(s.weeksPerLevel)} {s.cumulative ? "til sammen" : "på rad"} for å gå opp ett nivå.</p>}
       </section>
     </div>
   );

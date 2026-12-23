@@ -1,6 +1,7 @@
+import { LevelEditor, levelGoal, type Step } from "./levels";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { api, ApiError } from "./api";
-import { ExerciseField, ExtraHistory, type Extra, errorText, Failed, Header, Icon, initial, Loading, PhotoButton, toast, uker, useData, when, WEEKDAYS, WEEKDAYS_SHORT } from "./ui";
+import { ExerciseField, ExtraHistory, type Extra, errorText, Failed, Header, Icon, initial, Loading, PhotoButton, toast, okter, uker, useData, when, WEEKDAYS, WEEKDAYS_SHORT } from "./ui";
 import { InstallCard, PushCard } from "./notify";
 
 interface OverviewPerformer {
@@ -111,7 +112,7 @@ interface Detail {
   id: number;
   name: string;
   sessions: {id: number; name: string; day: number; done: boolean; checked: number; total: number}[];
-  stats: { target:number; current: string; streak: number; level: number; doneThisWeek: boolean; progress: number; weeksPerLevel: number };
+  stats: { levelPlan:Step[]; target:number; current: string; streak: number; level: number; doneThisWeek: boolean; progress: number; weeksPerLevel: number };
   instructors: { id: number; name: string }[];
   exerciseCount: number;
   completions: {
@@ -137,6 +138,7 @@ export function PerformerDetail({ id, meId }: { id: string; meId: number }) {
   const [busy, setBusy] = useState(false);
   if (error) return <Failed error={error} retry={reload} />;
   if (!d) return <Loading />;
+  const goal = levelGoal(d.stats.levelPlan, d.stats.level);
   const completed = d.completions.filter((x) => x.weekStart === d.stats.current && d.sessions.some(s => s.id === x.sessionId));
   const thisWeek = completed.find(x => x.id === selected) ?? completed.find(x => !x.reactions.length) ?? completed[0];
   const target = d.sessions.find(s => s.id === thisWeek?.sessionId);
@@ -180,7 +182,7 @@ export function PerformerDetail({ id, meId }: { id: string; meId: number }) {
       <section class="card teal stack" style={{ gap: "6px" }}>
         <p class="label">Denne uka</p>
         <strong>{completed.length} av {d.sessions.length} økter fullført · Mål {d.stats.target}</strong>
-        <p>{d.stats.progress} av {uker(d.stats.weeksPerLevel)} mot neste nivå</p>
+        <p>{d.stats.progress} av {goal ? okter(goal) : uker(d.stats.weeksPerLevel)} mot neste nivå</p>
         {d.sessions.filter(s => !s.done && s.checked).map(s => <p>{s.name} · {s.checked}/{s.total} huket av</p>)}
         {multi && d.sessions.map(s => <a class="btn on-teal" href={`#/i/p/${id}/edit?session=${s.id}`}>
           {s.done && <Icon.check />}{WEEKDAYS_SHORT[s.day]} · {s.name} <Icon.pencil />
@@ -223,6 +225,7 @@ export function PerformerDetail({ id, meId }: { id: string; meId: number }) {
         </section>
       )}
 
+      {d.goal && <LevelEditor key={id + ":" + d.goal.revision} id={id} plan={d.stats.levelPlan} revision={d.goal.revision} reload={reload} />}
       {total > 0 && <section class="card stack">
         <h2>{d.history.length === 1 ? "Forrige uke" : "Siste " + uker(d.history.length)}</h2>
         <strong>{finished} av {total} planlagte økter · {Math.round(100 * finished / total)} %</strong>
@@ -254,8 +257,10 @@ export function PerformerDetail({ id, meId }: { id: string; meId: number }) {
             <option value="0">Alle planlagte økter</option>
             {d.upcoming.map((_,i) => <option value={i+1}>{i+1} av {d.upcoming.length}</option>)}
           </select></label>
+          <div hidden={!!goal}>
           <label>Uker per nivå<input class="input" type="number" inputMode="numeric" name="weeks" min="1" max="52" required defaultValue={d.goal.weeks} /></label>
           <label class="row"><input type="checkbox" name="sum" defaultChecked={!!d.goal.cumulative} /> Tell uker totalt i stedet for på rad</label>
+          </div>
           <button class="btn" disabled={busy}>Lagre mål fra mandag</button>
         </form>
         <p class="small">Trykk for å endre fra mandag. Denne uka beholdes.</p>
@@ -518,6 +523,7 @@ export function EditSession({ id, owner, target, week }: { week: string | null; 
     <div class="screen">
       <Header title={week ? "Neste uke" : adding ? "Ny økt" : "Ukens økt"} back={`#/i/p/${id}`} sub={`for ${data.performerName}`} />
 
+      {empty && !dirty && <a class="btn" href={`#/i/p/${id}`}>Sett opp nivåplan</a>}
       {conflict && (
         <details ref={conflictPanel} class="card" open>
           <summary>Økta er endret. Se utkastet ditt</summary>

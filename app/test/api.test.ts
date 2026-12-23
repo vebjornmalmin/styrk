@@ -670,6 +670,39 @@ it("prepares sessions without a link and claims the same plan at registration", 
   expect((await admin.post(link+"?plan")).status).toBe(409);
 });
 
+it("counts sessions independently of weekly goals and preserves earned levels after edits", async () => {
+  const {id} = (await admin.post("/instructor/plans", {name:"Liv"})).data;
+  const path = "/programs/" + id;
+  const levels = [{sessions:1, name:"Start", description:"Prøv økta"}, {sessions:3, name:"Videre", description:""}];
+  const save = (revision:number) => admin.put(path+"/levels", {revision, levels});
+  expect((await other.put(path+"/levels", {revision:0,levels})).status).toBe(403);
+  expect((await admin.put(path+"/levels", {revision:0,levels:[{sessions:0}]})).status).toBe(400);
+  expect((await save(0)).status).toBe(200);
+  expect((await save(0)).status).toBe(409);
+  for (const revision of [1,2,3]) {
+    expect((await admin.put(path, {revision, sessionId:revision>1 ? "new" : undefined,
+      sessionName:"Økt "+revision, suggestedWeekday:revision, weeksPerLevel:4,
+      exercises:[{name:"Roing"}]})).status).toBe(200);
+  }
+  const link = (await admin.post("/users/"+id+"/login-link?plan")).data;
+  const person = new Person();
+  expect((await person.join(link.code,"Liv")).status).toBe(200);
+  const home = async () => (await person.get("/performer/home")).data;
+  const h = await home();
+  expect(h.stats.levelPlan).toEqual(levels);
+  const finish = async (sessionId:number) => (await person.post("/completions",{sessionId})).data;
+  expect((await finish(h.session.id)).stats).toMatchObject({level:2,progress:0,doneThisWeek:false});
+  expect((await finish(h.session.id)).leveledUp).toBeNull();
+  expect((await finish(h.others[0].id)).stats).toMatchObject({level:2,progress:1});
+  levels[0].sessions = 5;
+  levels[1].sessions = 1;
+  expect((await save(4)).status).toBe(200);
+  expect((await home()).stats).toMatchObject({level:3,progress:0,totalSessions:2});
+  expect((await finish(h.others[1].id)).leveledUp.level).toBe(4);
+  expect((await admin.put(path+"/levels",{revision:5,levels:[]})).status).toBe(200);
+  expect((await home()).stats).toMatchObject({level:4,levelPlan:[],progress:0});
+});
+
 describe("admin", () => {
   it("lists users for admins only and cannot remove itself", async () => {
     expect((await kari.get("/admin/users")).status).toBe(403);

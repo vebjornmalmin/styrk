@@ -10,8 +10,13 @@ export default defineConfig({
     emptyOutDir: true,
     target: "es2020",
     modulePreload: false,
+    // Native imports suffice for the two lazy JS modules. Keep shared code in app.js for offline use.
+    lib: { entry: "index.html", formats: ["es"] },
     rollupOptions: {
+      preserveEntrySignatures: false,
       output: {
+        minify: true,
+        comments: false,
         entryFileNames: "app.js",
         chunkFileNames: "app-[name].js",
         assetFileNames: (info) => (info.names?.[0]?.endsWith(".css") ? "app.css" : "[name][extname]"),

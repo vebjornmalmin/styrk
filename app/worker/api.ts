@@ -226,7 +226,10 @@ async function pushInbox(env: Env, exec: ExecutionContext | null, userIds: numbe
 
 // ---------------------------------------------------------------- stats
 
+interface LevelStep { name: string; description: string; sessions: number }
+
 interface Stats {
+  levelPlan: LevelStep[];
   programId: number | null;
   weeksPerLevel: number;
   sessionCount: number;
@@ -266,9 +269,9 @@ function active(week: string) {
 
 async function statsFor(c: Ctx, performerId: number): Promise<Stats> {
   const current = weekStart(c.now);
-  const program = await first<{ id: number; weeks_per_level: number }>(
+  const program = await first<{ id: number; level_plan: string }>(
     c,
-    "SELECT id, weeks_per_level FROM programs WHERE performer_id = ?",
+    "SELECT id, level_plan FROM programs WHERE performer_id = ?",
     performerId,
   );
   const sessionCount = program
@@ -278,14 +281,16 @@ async function statsFor(c: Ctx, performerId: number): Promise<Stats> {
     "SELECT week_start FROM reached_weeks WHERE performer_id=? AND week_start<=?", performerId, current);
   const counts = new Set(reached.map(r => r.week_start));
   const { doneThisWeek, streak } = weeklyProgress(current, w => counts.has(w));
-  const ups = await first<{n:number; last:string}>(c,
-    "SELECT COUNT(*) AS n, COALESCE(MAX(week_start),'') AS last FROM level_ups WHERE performer_id=?", performerId);
+  const levelPlan: LevelStep[] = JSON.parse(program?.level_plan ?? "[]");
+  const last = await first<{level:number; week_start:string; sessions_used:number|null}>(c,
+    "SELECT level, week_start, sessions_used FROM level_ups WHERE performer_id=? ORDER BY level DESC LIMIT 1", performerId);
   const goal = await goalFor(c, performerId, current);
   const weeksPerLevel = goal?.weeks ?? 8;
-  const earned = reached.filter(r => r.week_start > ups!.last).length;
+  const earned = reached.filter(r => r.week_start > (last?.week_start ?? "")).length;
   const progress = goal?.cumulative ? earned : Math.min(earned, streak);
-  const total = (await first<{ n: number; first:string|null }>(c,
-    "SELECT COUNT(*) AS n, MIN(week_start) AS first FROM completions WHERE performer_id = ?", performerId))!;
+  const total = (await first<{ n: number; first:string|null; sinceWeek:number }>(c,
+    "SELECT COUNT(*) AS n, MIN(week_start) AS first, COUNT(*) FILTER (WHERE week_start > ?) AS sinceWeek FROM completions WHERE performer_id = ?",
+    last?.week_start ?? "", performerId))!;
 
   const weeks = [];
   for (let i = 7; i >= 0; i--) {
@@ -303,8 +308,11 @@ async function statsFor(c: Ctx, performerId: number): Promise<Stats> {
     current,
     doneThisWeek,
     streak,
-    level: 1 + ups!.n,
-    progress: Math.min(progress, weeksPerLevel - (doneThisWeek ? 0 : 1)),
+    level: last?.level ?? 1,
+    levelPlan,
+    progress: levelPlan.length
+      ? (last?.sessions_used == null ? total.sinceWeek : total.n - last.sessions_used)
+      : Math.min(progress, weeksPerLevel - (doneThisWeek ? 0 : 1)),
     totalSessions: total.n,
     weeks,
   };
@@ -912,6 +920,31 @@ route("POST", "/checkoffs", "performer", async (c) => {
   return { ok: true };
 });
 
+// Re-evaluate against the latest stored plan in one statement. Lowering a
+// target can unlock several levels. Carry surplus sessions into the next one.
+function awardSessionLevels(c: Ctx, pid: number, streak: number) {
+  return c.env.DB.prepare(`
+    WITH RECURSIVE
+    previous AS (SELECT * FROM level_ups WHERE performer_id=?1 ORDER BY level DESC LIMIT 1),
+    plan AS (
+      SELECT level_plan AS steps, (SELECT COUNT(*) FROM completions WHERE performer_id=?1) AS total
+      FROM programs WHERE performer_id=?1 AND level_plan!='[]'
+    ),
+    earned(level, used) AS (
+      SELECT COALESCE((SELECT level FROM previous),1),
+        COALESCE((SELECT sessions_used FROM previous),
+          (SELECT COUNT(*) FROM completions WHERE performer_id=?1 AND week_start <= (SELECT week_start FROM previous)))
+      FROM plan
+      UNION ALL
+      SELECT level+1, used + json_extract(steps,'$[' || (min(level,json_array_length(steps))-1) || '].sessions')
+      FROM earned, plan WHERE used < total
+    )
+    INSERT OR IGNORE INTO level_ups(performer_id,level,week_start,streak,sessions_used)
+    SELECT ?1,level,?2,?3,used FROM earned, plan WHERE used <= total AND level > COALESCE((SELECT level FROM previous),1)
+    RETURNING level
+  `).bind(pid, weekStart(c.now), streak);
+}
+
 route("POST", "/completions", "performer", async (c) => {
   const workout = await body<{ userId?: number; week?: string; sessionId: number; photoId?: number }>(c);
   checkWorkoutScope(c, workout);
@@ -941,15 +974,18 @@ route("POST", "/completions", "performer", async (c) => {
 
   const stats = await statsFor(c, me);
   let leveledUp: { level: number; streak: number } | null = null;
-  if (inserted.meta.changes && stats.doneThisWeek && stats.progress >= stats.weeksPerLevel) {
+  if (inserted.meta.changes && stats.levelPlan.length) {
+    const result = await awardSessionLevels(c, me, stats.streak).all<{level:number}>();
+    if (result.results.length) leveledUp = {level: Math.max(...result.results.map(r => r.level)), streak: stats.streak};
+  } else if (inserted.meta.changes && stats.doneThisWeek && stats.progress >= stats.weeksPerLevel) {
     const level = stats.level + 1;
     const res = await run(
       c,
-      "INSERT OR IGNORE INTO level_ups (performer_id, level, week_start, streak) SELECT ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM level_ups WHERE performer_id = ? AND week_start = ?)",
+      "INSERT OR IGNORE INTO level_ups (performer_id, level, week_start, streak) SELECT ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM level_ups WHERE performer_id = ? AND week_start = ?) AND EXISTS (SELECT 1 FROM programs WHERE performer_id=? AND level_plan='[]')",
       me,
       level,
       w,
-      stats.streak, me, w,
+      stats.streak, me, w, me,
     );
     if (res.meta.changes) leveledUp = { level, streak: stats.streak };
   }
@@ -1171,6 +1207,32 @@ function editWeek(c: Ctx) {
   if (week !== addDays(current, 7)) throw new HttpError(400, "Uka har skiftet. Åpne planen på nytt.");
   return week;
 }
+
+route("PUT", "/programs/:id/levels", "instructor", async c => {
+  const pid = int(c.params[0], "Deltaker");
+  await requireManages(c, pid);
+  const {revision, levels} = await body<{revision:number; levels:LevelStep[]}>(c);
+  if (!Number.isSafeInteger(revision) || !Array.isArray(levels) || levels.length > 100)
+    throw new HttpError(400, "Sjekk nivåplanen (maks 100 nivåer)");
+  const plan = levels.map(step => {
+    if (!Number.isInteger(step?.sessions) || step.sessions < 1 || step.sessions > 365)
+      throw new HttpError(400, "Velg 1–365 økter per nivå");
+    return {name:text(step.name, 40, "Navn", false), description:text(step.description, 300, "Beskrivelse", false), sessions:step.sessions};
+  });
+  const stats = await statsFor(c, pid);
+  if (!stats.programId) throw new HttpError(404, "Fant ikke planen");
+  const db = c.env.DB;
+  try {
+    await db.batch([
+      db.prepare("UPDATE programs SET level_plan=?, revision=? WHERE id=?").bind(JSON.stringify(plan), revision+1, stats.programId),
+      awardSessionLevels(c, pid, stats.streak),
+    ]);
+  } catch (e) {
+    if (String(e).includes("stale_program_revision")) throw new HttpError(409, "Planen er endret. Hent på nytt.");
+    throw e;
+  }
+  return {ok:true};
+});
 
 route("PUT", "/programs/:id/goal", "instructor", async c => {
   const pid = int(c.params[0], "Deltaker");
