@@ -429,6 +429,61 @@ describe("reminders, inbox and push", () => {
     }
   });
 
+  it("sends only opted-in follow-ups to the participant and their own instructors", async () => {
+    const personal = "/performer/training-alerts";
+    const trainer = "/instructor/training-alerts";
+    const off = { missedDay: false, emptyWeek: false };
+    expect((await mamma.get(personal)).data).toEqual(off);
+    expect((await mamma.put(trainer, off)).status).toBe(403);
+    expect((await mamma.put(personal, { missedDay: 1 })).status).toBe(400);
+    const day = { ...off, missedDay: true };
+    const week = { ...off, emptyWeek: true };
+    await mamma.put(personal, day);
+    await kari.put(trainer, week);
+    await other.put(trainer, day);
+    expect((await mamma.get(personal)).data).toEqual(day);
+    expect(await reminders("2026-11-25")).toBe(0);
+    expect(await reminders("2026-12-16")).toBe(1);
+    expect(await reminders("2026-12-16")).toBe(0);
+    expect((await mamma.get("/notifications")).data).toContainEqual(expect.objectContaining({
+      kind: "missed_day", link: "#/p"
+    }));
+    expect(await reminders("2026-12-21")).toBe(2);
+    expect(await reminders("2026-12-21")).toBe(0);
+    expect((await kari.get("/notifications")).data).toContainEqual(expect.objectContaining({
+      kind: "empty_week", link: `#/i/p/${mamma.id}`
+    }));
+    await mamma.put(personal, off);
+    await kari.put(trainer, off);
+    await other.put(trainer, off);
+    expect(await reminders("2026-12-23")).toBe(0);
+  });
+
+  it("counts partial progress and late Sunday extra workouts as weekly input", async () => {
+    const personal = "/performer/training-alerts";
+    const trainer = "/instructor/training-alerts";
+    const off = { missedDay: false, emptyWeek: false };
+    const both = { missedDay: true, emptyWeek: true };
+    await mamma.put(personal, both);
+    await kari.put(trainer, both);
+    const now = "2026-12-08T12:00:00Z";
+    const exerciseId = (await mamma.get("/performer/home", now)).data.session.exercises[0].id;
+    expect((await mamma.post("/checkoffs", { exerciseId, done: true }, now)).status).toBe(200);
+    // Partial progress still leaves the planned session unfinished.
+    expect(await reminders("2026-12-09")).toBe(2);
+    expect((await kari.get("/notifications")).data).toContainEqual(expect.objectContaining({
+      kind: "missed_day", link: `#/i/p/${mamma.id}`
+    }));
+    expect((await pappa.post("/performer/extra", { activity: "Tur" }, "2026-12-13T22:59:00Z")).status).toBe(200);
+    expect(await reminders("2026-12-14")).toBe(0);
+    await kari.put(trainer, off);
+    expect(await reminders("2026-12-28")).toBe(1);
+    expect((await mamma.get("/notifications")).data).toContainEqual(expect.objectContaining({
+      kind: "empty_week", link: "#/p"
+    }));
+    await mamma.put(personal, off);
+  });
+
   it("marks the inbox read", async () => {
     expect((await mamma.get("/notifications/latest")).data.unread).toBeGreaterThan(0);
     await mamma.post("/notifications/read");

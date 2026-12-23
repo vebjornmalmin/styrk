@@ -274,3 +274,6 @@ summary { cursor: pointer; margin: -12px 0; padding-block: 12px; min-height: 48p
 
 .matches .row { gap: 0; }
 .matches button[aria-pressed] { width: 44px; flex: none; align-self: stretch; place-items: center; font-size: 1.45rem; color: var(--tomato-dark); }
+
+.alerts label { flex-wrap: nowrap; min-height: 48px; padding-block: 6px; }
+.alerts input { width: 22px; height: 22px; flex-shrink: 0; }
