@@ -5,16 +5,21 @@ import { spawn, execSync, type ChildProcess } from "node:child_process";
 import type { TestProject } from "vitest/node";
 import { rmSync } from "node:fs";
 
-const PORT = 8799;
-const STATE = ".wrangler/test-state";
+const mobile = process.env.STYRK_MOBILE === "1";
+const PORT = mobile ? 8797 : 8799;
+const STATE = mobile ? ".wrangler/mobile-state" : ".wrangler/test-state";
 let proc: ChildProcess | null = null;
 
 export async function setup(project: TestProject) {
   rmSync(STATE, { recursive: true, force: true });
   execSync(`npx wrangler d1 migrations apply styrk --local --persist-to ${STATE}`, { stdio: "ignore" });
-  // The first admin gets in the same way as in production: a link from the setup script.
-  const out = execSync(`node scripts/admin-invite.mjs Vebjørn --local --persist-to ${STATE} --json`).toString();
-  project.provide("adminCode", JSON.parse(out).code);
+  if (mobile) {
+    execSync(`npx wrangler d1 execute styrk --local --persist-to ${STATE} --file test/mobile.sql`, { stdio: "ignore" });
+  } else {
+    // The first admin gets in the same way as in production: a link from the setup script.
+    const out = execSync(`node scripts/admin-invite.mjs Vebjørn --local --persist-to ${STATE} --json`).toString();
+    project.provide("adminCode", JSON.parse(out).code);
+  }
   proc = spawn(
     "npx",
     [

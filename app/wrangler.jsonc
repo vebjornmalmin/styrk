@@ -15,8 +15,8 @@
       "migrations_dir": "migrations"
     }
   ],
-  // Reminders: Thursday and Sunday, 08:00 Oslo winter time (07:00 UTC).
-  "triggers": { "crons": ["0 7 * * THU", "0 7 * * SUN"] },
+  // Reminders: suggested weekday and Sunday fallback, 07:00 UTC.
+  "triggers": { "crons": ["0 7 * * *"] },
   "vars": {
     "INVITE_TTL_HOURS": "48",
     "VAPID_PUBLIC_KEY": "BL4V413f5HGSX0p07WsKMciFFXaPqaPwd6GLZDcLJ_KrjfVLiIF_XKwZVWYYTXJ7wQUPRR8mFfGOV3OhJDXiQvQ"

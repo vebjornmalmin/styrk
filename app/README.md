@@ -23,7 +23,15 @@ Live: https://styrk.atlas-memory.workers.dev
   - Sessions are a random token in an HttpOnly cookie, with only its hash in D1. They last 180 days and are extended while the app is in use. Removing a person ends all their sessions.
   - Do **not** turn on Cloudflare Access for this Worker. It would block everyone who isn't on its list.
 - **`DEV_AUTH=1`** (in `.dev.vars`, never deployed) turns on `/dev/login?name=…` locally, so you can be anyone without a passkey.
-- **Fonts are loaded from Google Fonts.** Self-hosting them is a small change if you would rather not.
+- **Fonts are served locally.** Work Sans and Alfa Slab One are cached for offline use. Their licenses are in `web/public/`.
+
+The daily job removes unattached photos after eight days. Workout completions, reactions, messages and notifications all retain their attachments.
+
+## Weekly plans
+
+One workout is the default. Trainers can add up to seven recurring workouts per participant. Changes apply this week. Earlier weeks keep their original requirements. Removing a workout retires it and keeps completion history.
+
+Participants can also log an activity and an optional note from home. These entries count towards the total in progress, independently of the weekly goal. Only the participant and the one trainer they optionally notify can see the entry. The latest twelve are shown.
 
 ## Developing
 
@@ -31,9 +39,15 @@ Live: https://styrk.atlas-memory.workers.dev
 npm install --legacy-peer-deps
 npm run admin-invite -- "Navn" --local   # first admin link for local dev
 npm run dev        # http://localhost:8787
-npm test           # 33 integration tests against a real local Worker + D1, with a software passkey
+npm test           # integration tests against a real local Worker + D1, with a software passkey
 npm run typecheck
+npx playwright-core install chromium webkit  # once for browser tests
+npm run test:mobile  # both engines, throwaway local D1 on port 8797
 ```
+
+The production build tests limit signed-in JavaScript (including on-demand exercise search) to 30,000 compressed bytes, the separate sign-in module to 5,500 bytes and CSS to 3,600 bytes. The mobile suite checks that cached workouts appear within 500 ms of tapping and require no additional workout download.
+
+The mobile suite covers portrait and landscape layouts, a shortened viewport for keyboard space, large text, draft conflicts, retries and offline restarts. It uses browser emulation. Check native keyboard and installed PWA behavior on a phone.
 
 `.dev.vars` (not in git):
 

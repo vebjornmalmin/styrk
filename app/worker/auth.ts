@@ -80,6 +80,14 @@ export async function cleanUp(env: Env, now: Date) {
   const iso = now.toISOString();
   const dayAgo = new Date(now.getTime() - 86400_000).toISOString().replace("T", " ").slice(0, 19);
   await env.DB.batch([
+    // Leave a full week for queued workouts to sync. Keep every shared attachment.
+    env.DB.prepare(`DELETE FROM photos WHERE created_at < datetime(?, '-8 days')
+      AND id NOT IN (
+        SELECT photo_id FROM completions WHERE photo_id IS NOT NULL
+        UNION ALL SELECT photo_id FROM reactions WHERE photo_id IS NOT NULL
+        UNION ALL SELECT photo_id FROM messages WHERE photo_id IS NOT NULL
+        UNION ALL SELECT photo_id FROM notifications WHERE photo_id IS NOT NULL
+      )`).bind(iso),
     env.DB.prepare("DELETE FROM auth_sessions WHERE expires_at < ?").bind(iso),
     env.DB.prepare("DELETE FROM auth_challenges WHERE expires_at < ?").bind(iso),
     env.DB.prepare("DELETE FROM invite_attempts WHERE at < ?").bind(dayAgo),

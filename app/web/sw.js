@@ -1,8 +1,41 @@
 // Styrk service worker. Pushes arrive empty; the text is read from the API so
 // nothing personal travels through the browser's push service.
 
-self.addEventListener("install", () => self.skipWaiting());
-self.addEventListener("activate", (e) => e.waitUntil(self.clients.claim()));
+const shell = "styrk-shell-__BUILD__";
+const files = ["/", "/app.js", "/app.css", "/work-sans.woff2", "/alfa-slab-one.woff2", "/manifest.webmanifest", "/icon-192.png", "/icon-512.png"];
+
+self.addEventListener("install", (event) => {
+  event.waitUntil(caches.open(shell).then((cache) => cache.addAll(files)).then(() => self.skipWaiting()));
+});
+
+self.addEventListener("activate", (event) => {
+  event.waitUntil((async () => {
+    for (const key of await caches.keys()) {
+      if (key.startsWith("styrk-shell-") && key !== shell) await caches.delete(key);
+    }
+    await self.clients.claim();
+  })());
+});
+
+self.addEventListener("fetch", (event) => {
+  const url = new URL(event.request.url);
+  if (url.origin === self.location.origin && ["/app-suggestions.js", "/exercises.json"].includes(url.pathname)) {
+    event.respondWith((async () => {
+      const cache = await caches.open(shell);
+      const cached = await cache.match(event.request);
+      if (cached) return cached;
+      const response = await fetch(event.request);
+      if (response.ok && response.headers.get("content-type")?.match(/javascript|json/)) await cache.put(event.request, response.clone());
+      return response;
+    })());
+    return;
+  }
+  if (event.request.method !== "GET" || url.origin !== self.location.origin || !files.includes(url.pathname)) return;
+  event.respondWith(fetch(event.request).catch(async () => {
+    const cached = await caches.match(url.pathname, { cacheName: shell });
+    return cached || Response.error();
+  }));
+});
 
 self.addEventListener("push", (event) => {
   event.waitUntil(
@@ -18,6 +51,9 @@ self.addEventListener("push", (event) => {
             title = data.latest.title;
             body = data.latest.body || "";
             link = "/" + (data.latest.link || "");
+          }
+          for (const client of await self.clients.matchAll({ type: "window" })) {
+            client.postMessage({ type: "unread", count: data.unread });
           }
           if (self.navigator.setAppBadge) self.navigator.setAppBadge(data.unread || 0).catch(() => {});
         }

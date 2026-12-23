@@ -1,14 +1,22 @@
+import { useWorkout } from "./workout";
 import { render } from "preact";
-import { useCallback, useEffect, useState } from "preact/hooks";
+import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import "./style.css";
-import { api } from "./api";
-import { ApiError } from "./api";
+import { api, ApiError, savedWorkout, SavedWorkout, transient, screens } from "./api";
 import { errorText, Icon, Loading, Nav, NavItem, Toaster } from "./ui";
 import { Inbox, refreshPush, registerServiceWorker } from "./notify";
 import { LevelUp, PerformerHome, PerformerProgress, PerformerSession } from "./performer";
 import { EditSession, INSTRUCTOR_INVITE_ROLES, InviteScreen, Message, Overview, PerformerDetail } from "./instructor";
 import { ADMIN_INVITE_ROLES, AdminUsers } from "./admin";
-import { InviteRedeem, Login } from "./onboarding";
+
+function SignIn({ code, onDone }: {code?: string; onDone: () => void}) {
+  const [screen, setScreen] = useState<typeof import("./onboarding")>();
+  const [failed, setFailed] = useState(false);
+  useEffect(() => { import("./onboarding").then(setScreen, () => setFailed(true)); }, []);
+  if (failed) return <button class="btn" onClick={() => location.reload()}>Prøv igjen</button>;
+  if (!screen) return <Loading />;
+  return code ? <screen.InviteRedeem code={code} /> : <screen.Login onDone={onDone} />;
+}
 
 interface Me {
   status: "ok" | "login";
@@ -34,36 +42,82 @@ function useHash() {
 function App() {
   const [me, setMe] = useState<Me | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [offline, setOffline] = useState<SavedWorkout | null>(null);
   const hash = useHash();
+  const overviewScroll = useRef(0);
+  const [filter, setFilter] = useState("all");
+  const workout = useWorkout(me?.user?.roles.includes("performer") ? me.user.id : offline?.userId);
 
   const load = useCallback(async () => {
     try {
       const m = await api.get<Me>("/me");
+      setOffline(null);
       setMe(m);
       setError(null);
       refreshPush(m.vapidKey ?? null);
     } catch (e) {
-      if (e instanceof ApiError && e.status === 401) setMe({ status: "login" });
-      else setError(errorText(e));
+      if (e instanceof ApiError && e.status === 401) {
+        setOffline(null);
+        setMe({ status: "login" });
+      } else {
+        if (transient(e)) setOffline(savedWorkout());
+        setError(errorText(e));
+      }
     }
   }, []);
 
   useEffect(() => {
     load();
     registerServiceWorker();
-    const onVisible = () => document.visibilityState === "visible" && load();
+    const onVisible = () => navigator.onLine && !document.hidden && load();
     document.addEventListener("visibilitychange", onVisible);
-    return () => document.removeEventListener("visibilitychange", onVisible);
+    window.addEventListener("online", load);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("online", load);
+    };
+  }, [load]);
+
+  const updateUnread = useCallback((unread: number) => {
+    setMe((current) => current && current.unread !== unread ? { ...current, unread } : current);
   }, []);
 
-  // Refresh the unread badge whenever the screen changes.
   useEffect(() => {
-    if (me?.status === "ok") load();
-  }, [hash]);
+    const onPush = (event: MessageEvent) => {
+      if (event.data?.type === "unread") {
+        screens.delete("/performer/home");
+        updateUnread(event.data.count);
+      }
+    };
+    navigator.serviceWorker?.addEventListener("message", onPush);
+    return () => navigator.serviceWorker?.removeEventListener("message", onPush);
+  }, [updateUnread]);
+
+  useEffect(() => {
+    if (!me && offline) {
+      if (!location.hash.startsWith("#/p/session") && location.hash !== "#/p/level") location.hash = "#/p/session";
+      window.addEventListener("workout-saved", load);
+      // Only poll for a service outage. A disconnected phone wakes via "online".
+      const retry = navigator.onLine ? window.setTimeout(load, 15000) : undefined;
+      const pause = () => clearTimeout(retry);
+      window.addEventListener("offline", pause);
+      return () => {
+        pause();
+        window.removeEventListener("offline", pause);
+        window.removeEventListener("workout-saved", load);
+      };
+    }
+  }, [me, offline, load]);
 
   const invite = location.pathname.match(/^\/invite\/([A-Za-z0-9-]+)$/);
-  if (invite) return <InviteRedeem code={invite[1]} />;
-  if (error)
+  if (invite) return <SignIn code={invite[1]} onDone={load} />;
+  if (!me && offline) {
+    return <div class="app">
+      <PerformerSession key={hash} selected={Number(new URLSearchParams(hash.split("?")[1]).get("session"))} userId={offline.userId} workout={workout} offline={offline} />
+      <Toaster />
+    </div>;
+  }
+  if (error && !me)
     return (
       <div class="screen">
         <div class="error">{error}</div>
@@ -71,7 +125,7 @@ function App() {
       </div>
     );
   if (!me) return <Loading />;
-  if (me.status === "login") return <Login onDone={load} />;
+  if (me.status === "login") return <SignIn onDone={load} />;
 
   const user = me.user!;
   const roles = user.roles;
@@ -95,11 +149,11 @@ function App() {
       { href: "#/p/progress", label: "Fremgang", icon: Icon.chart },
       { href: "#/p/inbox", label: "Varsler", icon: Icon.bell, badge: unread },
     ];
-    if (path === "/p/session") (screen = <PerformerSession />), (nav = []);
+    if (path === "/p/session") (screen = <PerformerSession key={hash} selected={Number(query.get("session"))} userId={user.id} workout={workout} />), (nav = []);
     else if (path === "/p/level") return <LevelUp />;
     else if (path === "/p/progress") screen = <PerformerProgress />;
-    else if (path === "/p/inbox") screen = <Inbox vapidKey={vapid} onRead={load} name={user.name} />;
-    else screen = <PerformerHome vapidKey={vapid} />;
+    else if (path === "/p/inbox") screen = <Inbox vapidKey={vapid} onRead={() => updateUnread(0)} name={user.name} />;
+    else screen = <PerformerHome workout={workout} userId={user.id} vapidKey={vapid} onUnread={updateUnread} />;
   } else if (area === "a" && isAdmin) {
     nav = [
       ...(isInstructor ? [{ href: "#/i", label: "Deltakere", icon: Icon.people }] : []),
@@ -114,12 +168,12 @@ function App() {
       ...(isAdmin ? [{ href: "#/a", label: "Brukere", icon: Icon.shield }] : []),
       { href: "#/i/inbox", label: "Varsler", icon: Icon.bell, badge: unread },
     ];
-    if ((m = path.match(/^\/i\/p\/(\d+)\/edit$/))) (screen = <EditSession id={m[1]} />), (nav = []);
+    if ((m = path.match(/^\/i\/p\/(\d+)\/edit$/))) (screen = <EditSession key={hash} target={query.get("session")}  id={m[1]} owner={user.id} />), (nav = []);
     else if ((m = path.match(/^\/i\/p\/(\d+)$/))) (screen = <PerformerDetail id={m[1]} meId={user.id} />), (nav = []);
     else if (path === "/i/message") (screen = <Message query={query} />), (nav = []);
     else if (path === "/i/invite") (screen = <InviteScreen roles={INSTRUCTOR_INVITE_ROLES} back="#/i" />), (nav = []);
-    else if (path === "/i/inbox") screen = <Inbox vapidKey={vapid} onRead={load} name={user.name} />;
-    else screen = <Overview vapidKey={vapid} />;
+    else if (path === "/i/inbox") screen = <Inbox vapidKey={vapid} onRead={() => updateUnread(0)} name={user.name} />;
+    else screen = <Overview key={user.id} vapidKey={vapid} scroll={overviewScroll} filter={filter} setFilter={setFilter} />;
   } else if (isPerformer) {
     location.hash = "#/p";
     return <Loading />;
@@ -137,7 +191,7 @@ function App() {
   return (
     <div class={`app ${nav.length ? "with-nav" : ""}`}>
       {switchTo && nav.length > 0 && (
-        <a href={switchTo.href} class="btn ghost" style={{ alignSelf: "flex-end", margin: "8px 12px -16px 0", fontSize: "14px" }}>
+        <a href={switchTo.href} class="btn ghost" style={{ alignSelf: "flex-end", margin: "8px 12px -16px 0", fontSize: "0.875rem" }}>
           {switchTo.label}
         </a>
       )}

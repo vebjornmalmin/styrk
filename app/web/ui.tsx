@@ -1,6 +1,6 @@
 import { ComponentChildren } from "preact";
-import { useCallback, useEffect, useState } from "preact/hooks";
-import { api, ApiError, uploadPhoto } from "./api";
+import { useCallback, useEffect, useState, useRef } from "preact/hooks";
+import { api, ApiError, uploadPhoto, screens, freshHome, transient } from "./api";
 
 // ---------------------------------------------------------------- icons
 
@@ -24,6 +24,7 @@ export const Icon = {
   chat: ({ size = 18 }: { size?: number }) => <Svg size={size}><path d="M21 15a2 2 0 0 1-2 2H8l-4 4V5a2 2 0 0 1 2-2h13a2 2 0 0 1 2 2z" /></Svg>,
   heart: () => <Svg size={18}><path d="M20.8 4.6a5.5 5.5 0 0 0-7.8 0L12 5.7l-1-1.1a5.5 5.5 0 0 0-7.8 7.8l1 1.1L12 21l7.8-7.5 1-1.1a5.5 5.5 0 0 0 0-7.8z" /></Svg>,
   camera: () => <Svg size={20}><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z" /><circle cx="12" cy="13" r="4" /></Svg>,
+  copy: () => <Svg size={19}><rect x="8" y="8" width="13" height="13" rx="2" /><path d="M15 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v9a1 1 0 0 0 1 1h1" /></Svg>,
   pencil: () => <Svg size={18}><path d="M12 20h9" /><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z" /></Svg>,
   plus: () => <Svg size={20} stroke={2.4}><path d="M12 5v14M5 12h14" /></Svg>,
   close: () => <Svg size={18} stroke={2.4}><path d="M18 6L6 18M6 6l12 12" /></Svg>,
@@ -37,19 +38,50 @@ export const Icon = {
 // ---------------------------------------------------------------- data hook
 
 export function useData<T>(path: string | null) {
-  const [data, setData] = useState<T | null>(null);
+  const cacheable = path && ["/performer/home", "/performer/progress", "/instructor/overview"].includes(path);
+  const [data, setData] = useState<T | null>(() => cacheable ? (screens.get(path) as T ?? null) : null);
   const [error, setError] = useState<string | null>(null);
+  const request = useRef<AbortController | null>(null);
   const load = useCallback(async () => {
     if (!path) return;
+    request.current?.abort();
+    const { signal } = request.current = new AbortController();
     try {
-      setData(await api.get<T>(path));
+      const result = await api.get<T>(path, signal);
+      if (signal.aborted) return;
+      if (cacheable) screens.set(path, result);
+      setData(result);
       setError(null);
     } catch (e) {
+      if (signal.aborted) return;
+      if (cacheable && screens.has(path) && transient(e)) return;
       setError(e instanceof ApiError ? e.message : "Noe gikk galt");
     }
   }, [path]);
   useEffect(() => {
-    load();
+    const refreshHome = () => {
+      if (navigator.onLine && !document.hidden && !freshHome()) void load();
+    };
+    if (path === "/performer/home") {
+      // A previous screen can finish refreshing between render and this effect.
+      if (freshHome()) setData(screens.get(path) as T);
+      else void load();
+      document.addEventListener("visibilitychange", refreshHome);
+      window.addEventListener("online", refreshHome);
+    } else void load();
+    const refreshCheck = () => {
+      request.current?.abort();
+      setData(screens.get("/performer/home") as T);
+    };
+    if (path === "/performer/home") window.addEventListener("check-saved", refreshCheck);
+    if (cacheable) window.addEventListener("workout-saved", load);
+    return () => {
+      request.current?.abort();
+      window.removeEventListener("workout-saved", load);
+      window.removeEventListener("check-saved", refreshCheck);
+      document.removeEventListener("visibilitychange", refreshHome);
+      window.removeEventListener("online", refreshHome);
+    };
   }, [load]);
   return { data, error, reload: load, setData };
 }
@@ -100,7 +132,7 @@ export function Header({ title, sub, back }: { title: string; sub?: string; back
         </a>
       )}
       <div class="grow">
-        <h1 style={{ fontSize: "26px" }}>{title}</h1>
+        <h1>{title}</h1>
         {sub && <p class="muted small" style={{ marginTop: "2px" }}>{sub}</p>}
       </div>
     </header>
@@ -152,43 +184,105 @@ export function when(iso: string): string {
 export function PhotoButton({
   photoId,
   onChange,
+  onBusy,
   label = "Legg ved et bilde",
 }: {
   photoId: number | null;
   onChange: (id: number | null) => void;
+  onBusy: (busy: boolean) => void;
   label?: string;
 }) {
-  const [busy, setBusy] = useState(false);
+  const [preview, setPreview] = useState<string | null>(null);
+  const pending = useRef<AbortController | null>(null);
+  useEffect(() => () => pending.current?.abort(), []);
+  useEffect(() => () => {
+    if (preview) URL.revokeObjectURL(preview);
+  }, [preview]);
+
+  const remove = () => {
+    pending.current?.abort();
+    pending.current = null;
+    setPreview(null);
+    onChange(null);
+    onBusy(false);
+  };
+
   const pick = async (e: Event) => {
     const input = e.currentTarget as HTMLInputElement;
     const file = input.files?.[0];
     input.value = "";
     if (!file) return;
-    setBusy(true);
+    const controller = new AbortController();
+    pending.current = controller;
+    setPreview(URL.createObjectURL(file));
+    onBusy(true);
     try {
-      onChange(await uploadPhoto(file));
+      const id = await uploadPhoto(file, controller.signal);
+      if (!controller.signal.aborted) onChange(id);
     } catch (err) {
-      toast(errorText(err));
+      if (!controller.signal.aborted) toast(errorText(err));
     } finally {
-      setBusy(false);
+      if (pending.current === controller) {
+        pending.current = null;
+        setPreview(null);
+        onBusy(false);
+      }
     }
   };
-  if (photoId) {
+  if (preview || photoId) {
     return (
       <div class="card flat row" style={{ padding: "4px" }}>
-        <img class="photo-thumb" style={{ width: "44px", height: "44px" }} src={`/api/photos/${photoId}`} alt="Vedlagt bilde" />
-        <span class="grow" style={{ fontWeight: 600 }}>Bilde lagt ved</span>
-        <button class="icon-btn" style={{ border: 0, background: "transparent" }} aria-label="Fjern bildet" onClick={() => onChange(null)}>
-          <Icon.close />
-        </button>
+        <img class="photo-thumb" style={{ width: "54px", height: "54px" }} src={preview ?? `/api/photos/${photoId}`} alt="Vedlagt bilde" />
+        <span class="grow" role="status">{preview ? "Laster opp …" : "Bilde lagt ved"}</span>
+        <button class="btn ghost" onClick={remove}>Fjern</button>
       </div>
     );
   }
   return (
-    <label class="btn dashed block" aria-busy={busy}>
+    <label class="btn dashed block">
       <Icon.camera />
-      {busy ? "Laster opp …" : label}
-      <input type="file" accept="image/*" class="sr" onChange={pick} disabled={busy} />
+      {label}
+      <input type="file" accept="image/*" class="sr" onChange={pick} />
     </label>
   );
+}
+
+export interface Extra { activity: string; note: string; at: string; trainer: string | null }
+
+export function ExtraHistory({ rows, mine }: { rows: Extra[]; mine?: boolean }) {
+  return rows.length ? <details class="card">
+    <summary>Siste ekstraøkter</summary>
+    {rows.map(x => <p style={{marginTop: "12px"}}>
+      <strong>{x.activity}</strong> · {when(x.at)}
+      {x.note && <span style={{display:"block"}}>{x.note}</span>}
+      {mine && <small class="muted" style={{display:"block"}}>{x.trainer ? "Delt med " + x.trainer : "Bare meg"}</small>}
+    </p>)}
+  </details> : null;
+}
+
+import type { Library } from "./exercises";
+
+export function ExerciseField({ value, change, owner, ...props }: {
+  owner: number; value: string; change: (name: string, item?: Library[number], old?: Library[number]) => void; id?: string; name?: string; required?: boolean;
+  maxLength: number; inputRef?: import("preact").Ref<HTMLInputElement>;
+}) {
+  const [panel, show] = useState<{Panel: typeof import("./suggestions").Suggestions; library: Library; old?: Library[number]} | null>(null);
+  const Panel = panel?.Panel;
+  const { inputRef, ...attrs } = props;
+  const close = () => show(null);
+  return <div>
+    <input {...attrs} class="input" ref={inputRef} value={value} autoComplete="off"
+      placeholder="Navn eller muskel" aria-expanded={!!Panel}
+      onFocus={async e => {
+        const input = e.currentTarget;
+        try {
+          const { Suggestions, loadLibrary } = await import("./suggestions");
+          const library = await loadLibrary();
+          if (document.activeElement === input) show({ Panel: Suggestions, library, old: library.find(x => x.name === value) });
+        } catch { /* Free entry still works without the library. */ }
+      }}
+      onKeyDown={e => { if (e.key === "Escape") close(); }}
+      onInput={e => change(e.currentTarget.value)} />
+    {Panel && <Panel owner={owner} library={panel.library} query={value} close={close} choose={item => { change(item.name, item, panel.old); close(); }} />}
+  </div>;
 }

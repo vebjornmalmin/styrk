@@ -39,11 +39,12 @@ export async function refreshPush(vapidKey: string | null) {
   }
 }
 
-export function PushCard({ vapidKey, text }: { vapidKey: string | null; text: string }) {
+export function PushCard({ vapidKey, text, inbox = false }: { inbox?: boolean; vapidKey: string | null; text: string }) {
   const [state, setState] = useState<NotificationPermission | "unsupported">(
     pushSupported() ? Notification.permission : "unsupported",
   );
-  if (!vapidKey || state !== "default") return null;
+  const [dismissed, setDismissed] = useState(() => localStorage.getItem("styrk-hide-push") === "1");
+  if ((!inbox && dismissed) || !vapidKey || state !== "default") return null;
   const enable = async () => {
     try {
       const p = await Notification.requestPermission();
@@ -63,6 +64,10 @@ export function PushCard({ vapidKey, text }: { vapidKey: string | null; text: st
         <p class="grow" style={{ fontWeight: 600 }}>{text}</p>
       </div>
       <button class="btn yellow" onClick={enable}>Slå på varsler</button>
+      {!inbox && <button class="btn ghost" onClick={() => {
+        localStorage.setItem("styrk-hide-push", "1");
+        setDismissed(true);
+      }}>Ikke nå</button>}
     </section>
   );
 }
@@ -163,7 +168,7 @@ export function Inbox({ onRead, vapidKey, name }: { onRead: () => void; vapidKey
   return (
     <div class="screen">
       <h1 class="title">Varsler</h1>
-      <PushCard vapidKey={vapidKey} text="Få beskjed på telefonen når noe nytt skjer." />
+      <PushCard inbox vapidKey={vapidKey} text="Få beskjed på telefonen når noe nytt skjer." />
       {!data.length && <p class="muted">Ingen varsler ennå.</p>}
       {!!fresh.length && <p class="label muted">Nye</p>}
       {fresh.map((n) => item(n, true))}

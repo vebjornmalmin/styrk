@@ -6,7 +6,7 @@ import { errorText, Loading } from "./ui";
 function Shell({ children }: { children: preact.ComponentChildren }) {
   return (
     <div class="screen" style={{ justifyContent: "center" }}>
-      <h1 style={{ fontSize: "44px", textAlign: "center", color: "var(--tomato)" }}>Styrk</h1>
+      <h1 style={{ fontSize: "2.75rem", textAlign: "center", color: "var(--tomato)" }}>Styrk</h1>
       <section class="card stack">{children}</section>
     </div>
   );
@@ -63,7 +63,7 @@ function CopyLink() {
 function OpenInBrowser({ onTry }: { onTry?: () => void }) {
   return (
     <>
-      <h2 style={{ fontSize: "24px" }}>Åpne lenken i {isIOS ? "Safari" : "Chrome"}</h2>
+      <h2 style={{ fontSize: "1.5rem" }}>Åpne lenken i {isIOS ? "Safari" : "Chrome"}</h2>
       <p>Lenken åpnet seg inne i en annen app. Der virker ikke innloggingen med fingeravtrykk eller ansikt.</p>
       <ol class="stack" style={{ paddingLeft: "20px", margin: 0 }}>
         {isIOS ? (
@@ -145,13 +145,15 @@ export function InviteRedeem({ code }: { code: string }) {
   const [tips, setTips] = useState(false);
   const [tryHere, setTryHere] = useState(false);
   useEffect(() => {
-    api.get<any>(`/invites/check/${encodeURIComponent(code)}`).then(
+    const controller = new AbortController();
+    api.get<any>(`/invites/check/${encodeURIComponent(code)}`, controller.signal).then(
       (i) => {
         setInfo(i);
         setName(i.name);
       },
-      (e) => setFatal(errorText(e)),
+      (e) => { if (!controller.signal.aborted) setFatal(errorText(e)); },
     );
+    return () => controller.abort();
   }, [code]);
   const { prepared, error, refresh } = usePrepared(() => api.post("/auth/register/options", { code }), !!info);
 
@@ -191,12 +193,12 @@ export function InviteRedeem({ code }: { code: string }) {
     <Shell>
       {newPhone ? (
         <>
-          <h2 style={{ fontSize: "24px" }}>Ny innlogging for {info.name}</h2>
+          <h2 style={{ fontSize: "1.5rem" }}>Ny innlogging for {info.name}</h2>
           <p>Lag innlogging på denne telefonen, så kommer du rett inn igjen. Det du har gjort i appen er der fortsatt.</p>
         </>
       ) : (
         <>
-          <h2 style={{ fontSize: "24px" }}>Velkommen, {info.name}!</h2>
+          <h2 style={{ fontSize: "1.5rem" }}>Velkommen, {info.name}!</h2>
           <p>{info.inviter ?? "Du"} har invitert deg til Styrk som {info.roleWord}.</p>
           <div class="field">
             <label for="navn">Hva vil du kalles i appen?</label>
@@ -245,7 +247,7 @@ export function Login({ onDone }: { onDone: () => void }) {
 
   return (
     <Shell>
-      <h2 style={{ fontSize: "24px" }}>Logg inn</h2>
+      <h2 style={{ fontSize: "1.5rem" }}>Logg inn</h2>
       <p>Bruk fingeravtrykk, ansikt eller PIN-koden på telefonen.</p>
       {(problem || error) && <div class="error">{problem || error}</div>}
       <button class="btn primary big block" onClick={go} disabled={busy || !prepared}>Logg inn</button>

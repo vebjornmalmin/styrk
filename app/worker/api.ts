@@ -198,6 +198,10 @@ export async function notify(
       ).bind(id, n.kind, n.title, n.body ?? "", n.link ?? "", n.photoId ?? null, at),
     ),
   );
+  await pushInbox(env, exec, userIds);
+}
+
+async function pushInbox(env: Env, exec: ExecutionContext | null, userIds: number[]) {
   const placeholders = userIds.map(() => "?").join(",");
   const subs = await env.DB.prepare(`SELECT id, endpoint FROM push_subs WHERE user_id IN (${placeholders})`)
     .bind(...userIds)
@@ -223,6 +227,7 @@ interface Stats {
   programId: number | null;
   weeksPerLevel: number;
   sessionCount: number;
+  firstWeek: string;
   current: string;
   doneThisWeek: boolean;
   streak: number;
@@ -232,6 +237,22 @@ interface Stats {
   weeks: { weekStart: string; weekNumber: number; done: boolean; current: boolean }[];
 }
 
+function weeklyProgress(current: string, complete: (week: string) => boolean) {
+  const doneThisWeek = complete(current);
+  let streak = 0;
+  for (let w = doneThisWeek ? current : addDays(current, -7); complete(w); w = addDays(w, -7)) streak++;
+
+  return { doneThisWeek, streak };
+}
+
+// Count only workouts assigned that week, including after a plan changes.
+const weekFinished = `NOT EXISTS (
+  SELECT 1 FROM sessions required WHERE required.program_id = pr.id
+    AND required.first_week <= c.week_start AND (required.end_week IS NULL OR required.end_week > c.week_start)
+    AND NOT EXISTS (SELECT 1 FROM completions done WHERE done.session_id = required.id
+      AND done.performer_id = c.performer_id AND done.week_start = c.week_start)
+)`;
+
 async function statsFor(c: Ctx, performerId: number): Promise<Stats> {
   const current = weekStart(c.now);
   const program = await first<{ id: number; weeks_per_level: number }>(
@@ -240,20 +261,18 @@ async function statsFor(c: Ctx, performerId: number): Promise<Stats> {
     performerId,
   );
   const sessionCount = program
-    ? (await first<{ n: number }>(c, "SELECT COUNT(*) AS n FROM sessions WHERE program_id = ?", program.id))!.n
+    ? (await first<{ n: number }>(c, "SELECT COUNT(*) AS n FROM sessions WHERE program_id = ? AND end_week IS NULL", program.id))!.n
     : 0;
   const perWeek = await all<{ week_start: string; n: number }>(
     c,
-    "SELECT week_start, COUNT(DISTINCT session_id) AS n FROM completions WHERE performer_id = ? GROUP BY week_start",
+    `SELECT c.week_start, ${weekFinished} AS n FROM completions c JOIN programs pr ON pr.performer_id = c.performer_id
+     WHERE c.performer_id = ? GROUP BY c.week_start ORDER BY c.week_start`,
     performerId,
   );
   const counts = new Map(perWeek.map((r) => [r.week_start, r.n]));
-  const complete = (w: string) => sessionCount > 0 && (counts.get(w) ?? 0) >= sessionCount;
+  const complete = (w: string) => counts.get(w) === 1;
 
-  const doneThisWeek = complete(current);
-  let streak = 0;
-  for (let w = doneThisWeek ? current : addDays(current, -7); complete(w); w = addDays(w, -7)) streak++;
-
+  const { doneThisWeek, streak } = weeklyProgress(current, complete);
   const ups = (await first<{ n: number }>(c, "SELECT COUNT(*) AS n FROM level_ups WHERE performer_id = ?", performerId))!.n;
   const weeksPerLevel = program?.weeks_per_level ?? 8;
   const total = (await first<{ n: number }>(c, "SELECT COUNT(*) AS n FROM completions WHERE performer_id = ?", performerId))!.n;
@@ -268,6 +287,7 @@ async function statsFor(c: Ctx, performerId: number): Promise<Stats> {
     programId: program?.id ?? null,
     weeksPerLevel,
     sessionCount,
+    firstWeek: perWeek[0]?.week_start ?? current,
     current,
     doneThisWeek,
     streak,
@@ -682,46 +702,36 @@ async function joinFromInvite(c: Ctx, inv: any, userId: number, name: string) {
 
 // ---------------------------------------------------------------- performer
 
-async function programSession(c: Ctx, performerId: number) {
-  const s = await first<{ id: number; name: string; suggested_weekday: number; program_id: number }>(
-    c,
-    `SELECT s.id, s.name, s.suggested_weekday, s.program_id FROM sessions s
-     JOIN programs p ON p.id = s.program_id WHERE p.performer_id = ? ORDER BY s.position, s.id LIMIT 1`,
-    performerId,
-  );
-  if (!s) return null;
-  const exercises = await all<any>(
-    c,
-    "SELECT id, name, dose, weight, how_to FROM exercises WHERE session_id = ? ORDER BY position, id",
-    s.id,
-  );
-  return { ...s, exercises };
+async function programSessions(c: Ctx, performerId: number) {
+  const sessions = await all<{ id: number; name: string; suggested_weekday: number; completed_at: string | null }>(
+    c, `SELECT s.id, s.name, s.suggested_weekday, done.completed_at FROM sessions s
+    JOIN programs p ON p.id = s.program_id
+    LEFT JOIN completions done ON done.session_id = s.id AND done.performer_id = p.performer_id AND done.week_start = ?
+    WHERE p.performer_id = ? AND s.end_week IS NULL ORDER BY s.position, s.id`, weekStart(c.now), performerId);
+  const exercises = await all<any>(c, `SELECT e.* FROM exercises e JOIN sessions s ON s.id = e.session_id
+    JOIN programs p ON p.id = s.program_id WHERE p.performer_id = ? AND s.end_week IS NULL ORDER BY e.position, e.id`, performerId);
+  return sessions.map((s) => ({ ...s, exercises: exercises.filter((e) => e.session_id === s.id) }));
 }
 
 route("GET", "/performer/home", "performer", async (c) => {
   const me = c.user!.id;
   const stats = await statsFor(c, me);
-  const session = await programSession(c, me);
-  const done = new Set(
-    (await all<{ exercise_id: number }>(
-      c,
-      "SELECT exercise_id FROM checkoffs WHERE performer_id = ? AND week_start = ?",
-      me,
-      stats.current,
-    )).map((r) => r.exercise_id),
-  );
-  const completion = session
-    ? await first<{ id: number; completed_at: string }>(
-        c,
-        "SELECT id, completed_at FROM completions WHERE session_id = ? AND performer_id = ? AND week_start = ?",
-        session.id,
-        me,
-        stats.current,
-      )
-    : null;
+  const done = new Set((await all<{ exercise_id: number }>(c,
+    "SELECT exercise_id FROM checkoffs WHERE performer_id = ? AND week_start = ?", me, stats.current)).map((r) => r.exercise_id));
+  const workouts = (await programSessions(c, me)).filter((s) => s.exercises.length)
+    .sort((a, b) => a.suggested_weekday - b.suggested_weekday)
+    .map((s) => ({
+      id: s.id, name: s.name, suggestedWeekday: s.suggested_weekday, completedAt: s.completed_at,
+      exercises: s.exercises.map((e) => ({ id: e.id, name: e.name, dose: e.dose, weight: e.weight,
+        howTo: e.how_to, done: done.has(e.id) })),
+    }));
+  const session = workouts.find((s) => !s.completedAt && s.exercises.some((e) => e.done))
+    ?? workouts.find((s) => !s.completedAt) ?? workouts[0] ?? null;
   const msg = await first<any>(
     c,
-    `SELECT m.text, m.photo_id, m.created_at, u.name AS from_name FROM message_recipients r
+    `SELECT m.id, m.text, m.photo_id, m.created_at, u.name AS from_name,
+       EXISTS(SELECT 1 FROM notifications n WHERE n.user_id = r.to_id AND n.kind = 'message' AND n.read_at IS NULL) AS unread
+     FROM message_recipients r
      JOIN messages m ON m.id = r.message_id JOIN users u ON u.id = m.from_id
      WHERE r.to_id = ? ORDER BY m.created_at DESC, m.id DESC LIMIT 1`,
     me,
@@ -738,38 +748,32 @@ route("GET", "/performer/home", "performer", async (c) => {
     todayWeekday: today.weekday,
     weekNumber: weekNumber(stats.current),
     daysLeft: 6 - today.weekday,
-    session:
-      session && session.exercises.length
-        ? {
-            id: session.id,
-            name: session.name,
-            suggestedWeekday: session.suggested_weekday,
-            exercises: session.exercises.map((e: any) => ({
-              id: e.id,
-              name: e.name,
-              dose: e.dose,
-              weight: e.weight,
-              howTo: e.how_to,
-              done: done.has(e.id) || !!completion,
-            })),
-          }
-        : null,
-    completedAt: completion?.completed_at ?? null,
+    session,
+    trainers: await instructorsOf(c, me),
+    others: workouts.filter((s) => s !== session),
+    completedAt: session?.completedAt ?? null,
     stats,
     latestMessage: msg
-      ? { text: msg.text, photoId: msg.photo_id, createdAt: msg.created_at, from: msg.from_name }
+      ? { id: msg.id, read: !msg.unread, text: msg.text, photoId: msg.photo_id, createdAt: msg.created_at, from: msg.from_name }
       : null,
     unread,
   };
 });
 
+function checkWorkoutScope(c: Ctx, scope: { userId?: number; week?: string }) {
+  if (scope.userId !== undefined && scope.userId !== c.user!.id) throw new HttpError(403, "Bytt til riktig bruker");
+  if (scope.week !== undefined && scope.week !== weekStart(c.now)) throw new HttpError(409, "Uka er over. Åpne ukens økt på nytt.");
+}
+
 route("POST", "/checkoffs", "performer", async (c) => {
-  const { exerciseId, done } = await body<{ exerciseId: number; done: boolean }>(c);
+  const workout = await body<{ userId?: number; week?: string; exerciseId: number; done: boolean }>(c);
+  checkWorkoutScope(c, workout);
+  const { exerciseId, done } = workout;
   const id = int(exerciseId, "Øvelse");
   const owns = await first(
     c,
     `SELECT 1 FROM exercises e JOIN sessions s ON s.id = e.session_id JOIN programs p ON p.id = s.program_id
-     WHERE e.id = ? AND p.performer_id = ?`,
+     WHERE e.id = ? AND p.performer_id = ? AND s.end_week IS NULL`,
     id,
     c.user!.id,
   );
@@ -781,12 +785,14 @@ route("POST", "/checkoffs", "performer", async (c) => {
 });
 
 route("POST", "/completions", "performer", async (c) => {
-  const { sessionId, photoId } = await body<{ sessionId: number; photoId?: number }>(c);
+  const workout = await body<{ userId?: number; week?: string; sessionId: number; photoId?: number }>(c);
+  checkWorkoutScope(c, workout);
+  const { sessionId, photoId } = workout;
   const me = c.user!.id;
   const sid = int(sessionId, "Økt");
   const owns = await first(
     c,
-    "SELECT 1 FROM sessions s JOIN programs p ON p.id = s.program_id WHERE s.id = ? AND p.performer_id = ?",
+    "SELECT 1 FROM sessions s JOIN programs p ON p.id = s.program_id WHERE s.id = ? AND p.performer_id = ? AND s.end_week IS NULL",
     sid,
     me,
   );
@@ -811,11 +817,11 @@ route("POST", "/completions", "performer", async (c) => {
     const level = stats.level + 1;
     const res = await run(
       c,
-      "INSERT OR IGNORE INTO level_ups (performer_id, level, week_start, streak) VALUES (?, ?, ?, ?)",
+      "INSERT OR IGNORE INTO level_ups (performer_id, level, week_start, streak) SELECT ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM level_ups WHERE performer_id = ? AND week_start = ?)",
       me,
       level,
       w,
-      stats.streak,
+      stats.streak, me, w,
     );
     if (res.meta.changes) leveledUp = { level, streak: stats.streak };
   }
@@ -826,7 +832,7 @@ route("POST", "/completions", "performer", async (c) => {
       kind: "completion",
       title: leveledUp
         ? `${c.user!.name} nådde nivå ${leveledUp.level}!`
-        : `${c.user!.name} har gjennomført ukens økt`,
+        : stats.sessionCount > 1 ? `${c.user!.name} har gjennomført en økt` : `${c.user!.name} har gjennomført ukens økt`,
       body: leveledUp ? `${weeks(leveledUp.streak)} på rad. Gi en reaksjon!` : "Gi en reaksjon?",
       link: `#/i/p/${me}`,
       photoId: photo,
@@ -843,6 +849,29 @@ route("POST", "/completions", "performer", async (c) => {
   return { ok: true, leveledUp, stats: await statsFor(c, me) };
 });
 
+route("POST", "/performer/extra", "performer", async (c) => {
+  const b = await body<{activity: string; note?: string; trainer?: string}>(c);
+  const me = c.user!.id;
+  const activity = text(b.activity, 80, "Aktivitet");
+  const note = text(b.note, 240, "Notat", false);
+  const trainer = b.trainer ? int(b.trainer, "Trener") : null;
+  if (trainer && !(await instructorsOf(c, me)).some((t) => t.id === trainer)) throw new HttpError(403, "Ukjent trener");
+  const writes = [c.env.DB.prepare("INSERT INTO extra_workouts (performer_id, trainer_id, activity, note) VALUES (?, ?, ?, ?)")
+    .bind(me, trainer, activity, note)];
+  if (trainer) writes.push(c.env.DB.prepare(
+    "INSERT INTO notifications (user_id, kind, title, body, link) VALUES (?, 'completion', ?, ?, ?)"
+  ).bind(trainer, `${c.user!.name} har logget en ekstraøkt`, activity, `#/i/p/${me}`));
+  await c.env.DB.batch(writes);
+  if (trainer) c.exec.waitUntil(pushInbox(c.env, null, [trainer]));
+  return { ok: true };
+});
+
+function extras(c: Ctx, pid: number, trainer: number | null = null) {
+  return all(c, `SELECT e.activity, e.note, e.created_at AS at, u.name AS trainer
+    FROM extra_workouts e LEFT JOIN users u ON u.id = e.trainer_id
+    WHERE e.performer_id = ?1 AND (?2 IS NULL OR e.trainer_id = ?2) ORDER BY e.id DESC LIMIT 12`, pid, trainer);
+}
+
 route("GET", "/performer/progress", "performer", async (c) => {
   const stats = await statsFor(c, c.user!.id);
   const levels = await all<any>(
@@ -850,47 +879,66 @@ route("GET", "/performer/progress", "performer", async (c) => {
     "SELECT level, week_start, streak FROM level_ups WHERE performer_id = ? ORDER BY level",
     c.user!.id,
   );
-  return { stats, levels };
+  const plan = await all<{id:number; name:string; done:number}>(c,
+    `SELECT s.id, s.name, done.id IS NOT NULL AS done
+     FROM programs p JOIN sessions s ON s.program_id=p.id
+     LEFT JOIN completions done ON done.session_id=s.id AND done.performer_id=p.performer_id AND done.week_start=?
+     WHERE p.performer_id=? AND s.end_week IS NULL AND EXISTS (SELECT 1 FROM exercises e WHERE e.session_id=s.id)
+     ORDER BY s.suggested_weekday, s.position, s.id`, stats.current, c.user!.id);
+  const ready = plan.length > 0;
+  const count = await first<{ n: number }>(c, "SELECT COUNT(*) AS n FROM extra_workouts WHERE performer_id = ?", c.user!.id);
+  return { stats, levels, ready, plan, extraCount: count!.n, extras: await extras(c, c.user!.id) };
 });
 
 // ---------------------------------------------------------------- instructor
 
+const roster = `SELECT DISTINCT u.id, u.name FROM group_members gi
+  JOIN group_members gp ON gp.group_id = gi.group_id AND gp.kind = 'performer'
+  JOIN users u ON u.id = gp.user_id
+  WHERE gi.user_id = ?1 AND gi.kind = 'instructor'`;
+const hasExercises = `EXISTS (SELECT 1 FROM exercises e JOIN sessions s ON s.id = e.session_id
+  JOIN programs pr ON pr.id = s.program_id WHERE pr.performer_id = p.id AND s.end_week IS NULL)`;
+
+route("GET", "/instructor/people", "instructor", async (c) => ({
+  performers: await all(c, `SELECT p.*, ${hasExercises} AS ready FROM (${roster}) p ORDER BY p.name`, c.user!.id),
+}));
+
 route("GET", "/instructor/overview", "instructor", async (c) => {
-  const performers = await all<{ id: number; name: string }>(
-    c,
-    `SELECT DISTINCT u.id, u.name FROM group_members gi
-     JOIN group_members gp ON gp.group_id = gi.group_id AND gp.kind = 'performer'
-     JOIN users u ON u.id = gp.user_id
-     WHERE gi.user_id = ? AND gi.kind = 'instructor' ORDER BY u.name`,
-    c.user!.id,
-  );
   const w = weekStart(c.now);
-  const out = [];
-  for (const p of performers) {
-    const stats = await statsFor(c, p.id);
-    const comp = await first<any>(
-      c,
-      `SELECT c.id, c.completed_at, c.photo_id, (SELECT COUNT(*) FROM reactions r WHERE r.completion_id = c.id) AS reactions
-       FROM completions c WHERE c.performer_id = ? AND c.week_start = ? ORDER BY c.completed_at DESC LIMIT 1`,
-      p.id,
-      w,
-    );
-    const hasExercises = !!(await first(
-      c,
-      `SELECT 1 FROM exercises e JOIN sessions s ON s.id = e.session_id JOIN programs pr ON pr.id = s.program_id
-       WHERE pr.performer_id = ? LIMIT 1`,
-      p.id,
-    ));
-    out.push({
-      id: p.id,
-      name: p.name,
-      streak: stats.streak,
-      level: stats.level,
-      doneThisWeek: stats.doneThisWeek,
-      completion: comp ? { id: comp.id, at: comp.completed_at, photoId: comp.photo_id, reactions: comp.reactions } : null,
-      needsSetup: !hasExercises,
-    });
-  }
+  const instructor = c.user!.id;
+  type PersonRow = {
+    id: number; name: string; ready: number; level: number; completionId: number | null;
+    completed_at: string; photo_id: number | null; reactions: number; unanswered: number; planned: number; finished: number;
+  };
+  type WeekRow = { performer_id: number; week_start: string };
+  const [people, weeks] = await c.env.DB.batch([
+    c.env.DB.prepare(`SELECT p.*, ${hasExercises} AS ready,
+      (SELECT COUNT(*) FROM sessions s JOIN programs pr ON pr.id=s.program_id WHERE pr.performer_id=p.id AND s.end_week IS NULL) AS planned,
+      (SELECT COUNT(*) FROM completions co JOIN sessions s ON s.id=co.session_id WHERE co.performer_id=p.id AND co.week_start=?2 AND s.end_week IS NULL) AS finished,
+      (SELECT COUNT(*) FROM completions co JOIN sessions s ON s.id=co.session_id
+        WHERE co.performer_id=p.id AND co.week_start=?2 AND s.end_week IS NULL
+        AND NOT EXISTS (SELECT 1 FROM reactions r WHERE r.completion_id=co.id)) AS unanswered,
+      1 + (SELECT COUNT(*) FROM level_ups WHERE performer_id = p.id) AS level,
+      c.id AS completionId, c.completed_at, c.photo_id,
+      (SELECT COUNT(*) FROM reactions WHERE completion_id = c.id) AS reactions
+      FROM (${roster}) p LEFT JOIN completions c ON c.id = (
+        SELECT id FROM completions WHERE performer_id = p.id AND week_start = ?2 AND session_id IN (SELECT id FROM sessions WHERE end_week IS NULL)
+        ORDER BY completed_at DESC, id DESC LIMIT 1)
+      ORDER BY p.name`).bind(instructor, w),
+    c.env.DB.prepare(`SELECT c.performer_id, c.week_start FROM (${roster}) p
+      JOIN programs pr ON pr.performer_id = p.id
+      JOIN completions c ON c.performer_id = p.id
+      GROUP BY c.performer_id, c.week_start
+      HAVING ${weekFinished}`).bind(instructor),
+  ]) as [D1Result<PersonRow>, D1Result<WeekRow>];
+  const completed = new Set(weeks.results.map((r) => r.performer_id + "/" + r.week_start));
+  const out = people.results.map((p) => {
+    return {
+      id: p.id, name: p.name, level: p.level, planned: p.planned, finished: p.finished, unanswered: p.unanswered, needsSetup: !p.ready,
+      ...weeklyProgress(w, (week) => completed.has(p.id + "/" + week)),
+      completion: p.completionId ? { id: p.completionId, at: p.completed_at, photoId: p.photo_id, reactions: p.reactions } : null,
+    };
+  });
   return { weekNumber: weekNumber(w), performers: out };
 });
 
@@ -901,8 +949,8 @@ route("GET", "/instructor/performers/:id", "instructor", async (c) => {
   const stats = await statsFor(c, pid);
   const comps = await all<any>(
     c,
-    `SELECT c.id, c.week_start, c.completed_at, c.photo_id FROM completions c
-     WHERE c.performer_id = ? ORDER BY c.completed_at DESC LIMIT 8`,
+    `SELECT c.id, c.session_id, c.week_start, c.completed_at, c.photo_id FROM completions c
+     WHERE c.performer_id = ? ORDER BY c.completed_at DESC, c.id DESC LIMIT 8`,
     pid,
   );
   const reactions = comps.length
@@ -914,22 +962,27 @@ route("GET", "/instructor/performers/:id", "instructor", async (c) => {
         ...comps.map((x) => x.id),
       )
     : [];
-  const checked = (await first<{ n: number }>(
-    c,
-    "SELECT COUNT(*) AS n FROM checkoffs WHERE performer_id = ? AND week_start = ?",
-    pid,
-    stats.current,
-  ))!.n;
-  const session = await programSession(c, pid);
+  const checked = new Set((await all<{exercise_id: number}>(c,
+    "SELECT exercise_id FROM checkoffs WHERE performer_id = ? AND week_start = ?", pid, stats.current,
+  )).map(row => row.exercise_id));
+  const sessions = (await programSessions(c, pid))
+    .sort((a, b) => a.suggested_weekday - b.suggested_weekday)
+    .map(s => ({
+      id: s.id, name: s.name, day: s.suggested_weekday, done: !!s.completed_at,
+      total: s.exercises.length, checked: s.exercises.filter(e => checked.has(e.id)).length,
+    }));
   return {
     id: u!.id,
     name: u!.name,
     stats,
     instructors: await instructorsOf(c, pid),
-    exerciseCount: session?.exercises.length ?? 0,
-    checkedThisWeek: checked,
+    extras: await extras(c, pid, c.user!.id),
+    sessions,
+    exerciseCount: sessions.reduce((n, s) => n + s.total, 0),
+    checkedThisWeek: sessions.reduce((n, s) => n + s.checked, 0),
     completions: comps.map((x) => ({
       id: x.id,
+      sessionId: x.session_id,
       weekStart: x.week_start,
       weekNumber: weekNumber(x.week_start),
       at: x.completed_at,
@@ -975,11 +1028,16 @@ route("POST", "/reactions", "instructor", async (c) => {
 route("GET", "/programs/:id", "instructor", async (c) => {
   const pid = int(c.params[0], "Deltaker");
   await requireManages(c, pid);
-  const p = await first<{ weeks_per_level: number }>(c, "SELECT weeks_per_level FROM programs WHERE performer_id = ?", pid);
-  const session = await programSession(c, pid);
+  const p = await first<{ weeks_per_level: number; revision: number }>(c, "SELECT weeks_per_level, revision FROM programs WHERE performer_id = ?", pid);
+  const sessions = await programSessions(c, pid);
+  const target = c.url.searchParams.get("session");
+  const session = target ? sessions.find((s) => s.id === Number(target)) : sessions[0];
+  if (target && target !== "new" && !session) throw new HttpError(404, "Fant ikke økta");
   const name = (await first<{ name: string }>(c, "SELECT name FROM users WHERE id = ?", pid))!.name;
   return {
     performerName: name,
+    days: sessions.map((s) => s.suggested_weekday),
+    revision: p?.revision ?? 0,
     weeksPerLevel: p?.weeks_per_level ?? 8,
     session: session
       ? {
@@ -1011,22 +1069,30 @@ route("PUT", "/programs/:id", "instructor", async (c) => {
   }));
 
   const DB = c.env.DB;
-  let program = await first<{ id: number; group_id: number }>(c, "SELECT id, group_id FROM programs WHERE performer_id = ?", pid);
+  const conflict = new HttpError(409, "Økta er endret av en annen instruktør.");
+  const revision = b.revision ?? 0;
+  let program = await first<{ id: number; revision: number }>(c, "SELECT id, revision FROM programs WHERE performer_id = ?", pid);
+  if (revision !== (program?.revision ?? 0)) throw conflict;
   if (!program) {
-    program = await first(c, "INSERT INTO programs (group_id, performer_id) VALUES (?, ?) RETURNING id, group_id", await myGroupId(c), pid);
+    await run(c, "INSERT OR IGNORE INTO programs (group_id, performer_id) VALUES (?, ?)", await myGroupId(c), pid);
+    program = await first(c, "SELECT id, revision FROM programs WHERE performer_id = ?", pid);
   }
-  let session = await programSession(c, pid);
-  if (!session) {
-    const s = await first<{ id: number }>(c, "INSERT INTO sessions (program_id, name) VALUES (?, ?) RETURNING id", program!.id, sessionName);
-    session = { id: s!.id, name: sessionName, suggested_weekday: day, program_id: program!.id, exercises: [] };
-  }
+  const sessions = await programSessions(c, pid);
+  const adding = b.sessionId === "new";
+  if (adding && (!sessions[0]?.exercises.length || sessions.length >= 7)) throw new HttpError(400, "Velg mellom én og sju økter");
+  const existing = b.sessionId == null ? sessions[0] : sessions.find((s) => s.id === b.sessionId);
+  if (!existing && !adding && b.sessionId != null) throw new HttpError(404, "Fant ikke økta");
+  if (!exercises.length) throw new HttpError(400, "Legg til minst én øvelse");
+  const session = existing ?? { id: 1 + Math.floor(Math.random() * 2 ** 50), exercises: [] };
   const keep = new Set(exercises.filter((e: any) => e.id).map((e: any) => e.id));
   const existingIds = new Set(session.exercises.map((e: any) => e.id));
   for (const id of keep) if (!existingIds.has(id)) throw new HttpError(400, "Ukjent øvelse");
 
   const stmts: D1PreparedStatement[] = [
-    DB.prepare("UPDATE programs SET weeks_per_level = ? WHERE id = ?").bind(weeks, program!.id),
-    DB.prepare("UPDATE sessions SET name = ?, suggested_weekday = ? WHERE id = ?").bind(sessionName, day, session.id),
+    DB.prepare("UPDATE programs SET weeks_per_level = ?, revision = ? WHERE id = ?").bind(weeks, revision + 1, program!.id),
+    !existing ? DB.prepare("INSERT INTO sessions (id, program_id, position, name, suggested_weekday, first_week) VALUES (?, ?, ?, ?, ?, ?)").bind(
+      session.id, program!.id, sessions.length, sessionName, day, adding ? weekStart(c.now) : "")
+    : DB.prepare("UPDATE sessions SET name = ?, suggested_weekday = ? WHERE id = ?").bind(sessionName, day, session.id),
   ];
   for (const old of session.exercises) {
     if (!keep.has(old.id)) stmts.push(DB.prepare("DELETE FROM exercises WHERE id = ?").bind(old.id));
@@ -1042,7 +1108,12 @@ route("PUT", "/programs/:id", "instructor", async (c) => {
           ),
     );
   });
-  await DB.batch(stmts);
+  try {
+    await DB.batch(stmts);
+  } catch (error) {
+    if (String(error).includes("stale_program_revision")) throw conflict;
+    throw error;
+  }
 
   // The waiting screen promises a notification when the session is ready.
   const firstTime = session.exercises.length === 0;
@@ -1052,6 +1123,26 @@ route("PUT", "/programs/:id", "instructor", async (c) => {
     body: firstTime ? `${sessionName}: ${exercises.length} øvelser. Gjør den når det passer denne uka.` : `${c.user!.name} har gjort endringer i ${sessionName}.`,
     link: "#/p",
   });
+  return { ok: true };
+});
+
+route("DELETE", "/programs/:id/sessions/:sid", "instructor", async (c) => {
+  const pid = int(c.params[0], "Deltaker");
+  await requireManages(c, pid);
+  const sid = int(c.params[1], "Økt");
+  const sessions = await programSessions(c, pid);
+  if (!sessions.some((s) => s.id === sid) || sessions.length < 2) throw new HttpError(400, "Behold minst én økt");
+  const revision = int(c.url.searchParams.get("revision"), "Versjon");
+  const db = c.env.DB;
+  try {
+    await db.batch([
+      db.prepare("UPDATE programs SET revision = ? WHERE performer_id = ?").bind(revision + 1, pid),
+      db.prepare("UPDATE sessions SET end_week = ? WHERE id = ?").bind(weekStart(c.now), sid),
+    ]);
+  } catch (error) {
+    if (String(error).includes("stale_program_revision")) throw new HttpError(409, "Hent øktene på nytt");
+    throw error;
+  }
   return { ok: true };
 });
 
@@ -1166,7 +1257,7 @@ route("POST", "/photos", "user", async (c) => {
   if (!data.byteLength || data.byteLength > MAX_PHOTO) throw new HttpError(413, "Bildet er for stort");
   const row = await first<{ id: number }>(
     c,
-    "INSERT INTO photos (owner_id, mime, data) VALUES (?, ?, ?) RETURNING id",
+    "INSERT INTO photos (id, owner_id, mime, data) VALUES (1 + (random() & 4503599627370495), ?, ?, ?) RETURNING id",
     c.user!.id,
     type,
     data,
@@ -1205,28 +1296,24 @@ export async function sendReminders(env: Env, now: Date) {
   const w = weekStart(now);
   const { weekday } = osloToday(now);
   const sunday = weekday === 6;
-  const since = new Date(now.getTime() - 20 * 3600_000).toISOString().replace("T", " ").slice(0, 19);
+  // Skip the Sunday fallback for anyone just reminded on Saturday.
+  const cooldown = sunday ? 36 : 20;
+  const since = new Date(now.getTime() - cooldown * 3600_000).toISOString().replace("T", " ").slice(0, 19);
   const performers = await env.DB.prepare(
-    `SELECT DISTINCT p.performer_id AS id FROM programs p
-     JOIN sessions s ON s.program_id = p.id JOIN exercises e ON e.session_id = s.id`,
-  ).all<{ id: number }>();
-  const due: number[] = [];
-  for (const { id } of performers.results) {
-    const sessions = (await env.DB.prepare(
-      "SELECT COUNT(*) AS n FROM sessions s JOIN programs p ON p.id = s.program_id WHERE p.performer_id = ?",
-    ).bind(id).first<{ n: number }>())!.n;
-    const done = (await env.DB.prepare(
-      "SELECT COUNT(DISTINCT session_id) AS n FROM completions WHERE performer_id = ? AND week_start = ?",
-    ).bind(id, w).first<{ n: number }>())!.n;
-    const already = await env.DB.prepare(
-      "SELECT 1 FROM notifications WHERE user_id = ? AND kind = 'reminder' AND created_at > ?",
-    ).bind(id, since).first();
-    if (done < sessions && !already) due.push(id);
-  }
+    `SELECT DISTINCT p.performer_id AS id
+     FROM programs p JOIN sessions s ON s.program_id = p.id
+     WHERE s.end_week IS NULL AND (s.suggested_weekday = ? OR ? = 6)
+       AND EXISTS (SELECT 1 FROM exercises e WHERE e.session_id = s.id)
+       AND NOT EXISTS (SELECT 1 FROM completions c WHERE c.session_id = s.id
+                       AND c.performer_id = p.performer_id AND c.week_start = ?)
+       AND NOT EXISTS (SELECT 1 FROM notifications n WHERE n.user_id = p.performer_id
+                       AND n.kind = 'reminder' AND n.created_at > ?)`,
+  ).bind(weekday, weekday, w, since).all<{ id: number }>();
+  const due = performers.results.map((p) => p.id);
   await notify(env, null, due, {
     kind: "reminder",
     title: sunday ? "Siste dag for ukens økt" : "Ukens økt venter på deg",
-    body: sunday ? "Du rekker det i dag. Du klarer det!" : "Du har til søndag.",
+    body: sunday ? "Du rekker det i dag. Du klarer det!" : "I dag er foreslått treningsdag. Du har til søndag.",
     link: "#/p",
     at: now,
   });

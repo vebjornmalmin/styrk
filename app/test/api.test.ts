@@ -229,6 +229,7 @@ describe("the weekly session", () => {
 
   it("shows a waiting screen before the session is set up", async () => {
     expect((await mamma.get("/performer/home")).data.session).toBe(null);
+    expect((await mamma.get("/performer/progress")).data.ready).toBe(false);
   });
 
   it("validates and saves the session", async () => {
@@ -251,7 +252,32 @@ describe("the weekly session", () => {
     expect((await mamma.post("/completions", { sessionId: pappaHome.session.id })).status).toBe(404);
   });
 
+  it("commits exactly one of two simultaneous instructor edits", async () => {
+    const path = `/programs/${ids.Pappa}`;
+    const { revision, session, weeksPerLevel } = (await admin.get(path)).data;
+    const edit = (name: string) => ({
+      revision, sessionName: name, weeksPerLevel, suggestedWeekday: session.suggestedWeekday,
+      exercises: [{ ...session.exercises[0], name }],
+    });
+    const results = await Promise.all([admin.put(path, edit("A")), kari.put(path, edit("B"))]);
+    expect(results.map((r) => r.status).sort()).toEqual([200, 409]);
+    const saved = (await admin.get(path)).data;
+    expect(saved.revision).toBe(revision + 1);
+    expect(saved.session.exercises[0].name).toBe(saved.session.name);
+    expect((await admin.put(path, edit("C"))).status).toBe(409);
+    expect((await admin.put(path, { ...edit(session.name), revision: saved.revision, exercises: session.exercises })).status).toBe(200);
+  });
+
+  it("rejects queued changes for a different account or training week", async () => {
+    const { session } = (await mamma.get("/performer/home", WEEK1)).data;
+    const check = { exerciseId: session.exercises[0].id, done: true };
+    expect((await mamma.post("/checkoffs", { ...check, userId: ids.Pappa }, WEEK1)).status).toBe(403);
+    expect((await mamma.post("/checkoffs", { ...check, week: "2026-11-16" }, WEEK1)).status).toBe(409);
+    expect((await mamma.post("/completions", { sessionId: session.id, week: "2026-11-16" }, WEEK1)).status).toBe(409);
+  });
+
   it("lets the performer tick exercises and finish the week", async () => {
+    expect((await mamma.get("/performer/progress", WEEK1)).data.ready).toBe(true);
     const home = (await mamma.get("/performer/home", WEEK1)).data;
     expect(home.session.name).toBe("Styrkeøkta");
     expect(home.stats.doneThisWeek).toBe(false);
@@ -264,6 +290,9 @@ describe("the weekly session", () => {
     expect(done.status).toBe(200);
     expect(done.data.leveledUp).toBe(null);
     expect(done.data.stats.streak).toBe(1);
+    const completed = (await mamma.get("/performer/home", WEEK1)).data.session;
+    expect(completed.completedAt).toBeTruthy();
+    expect(completed.exercises.map((e:any) => e.done)).toEqual(after.session.exercises.map((e:any) => e.done));
     // Twice in the same week counts once.
     expect((await mamma.post("/completions", { sessionId: home.session.id }, WEEK1)).data.stats.streak).toBe(1);
   });
@@ -286,11 +315,26 @@ describe("the weekly session", () => {
     expect((await mamma.post("/completions", { sessionId: home.session.id }, WEEK2)).data.leveledUp).toBe(null);
   });
 
+  it("scopes the lightweight roster and matches individual progress in the dashboard", async () => {
+    expect((await other.get("/instructor/people")).data.performers).toEqual([]);
+    expect((await mamma.get("/instructor/people")).status).toBe(403);
+    const people = (await admin.get("/instructor/people")).data.performers;
+    expect(people).toContainEqual({ id: ids.Mamma, name: "Mamma", ready: 1 });
+    for (const date of [WEEK1, WEEK2, WEEK4]) {
+      const { performers } = (await kari.get("/instructor/overview", date)).data;
+      const { streak, level, doneThisWeek } = (await mamma.get("/performer/progress", date)).data.stats;
+      const person = performers.find((p: any) => p.id === ids.Mamma);
+      expect(person).toMatchObject({ streak, level, doneThisWeek, needsSetup: false });
+      expect(!!person.completion).toBe(doneThisWeek);
+    }
+  });
+
   it("breaks the streak after a missed week but keeps the level", async () => {
     const stats = (await mamma.get("/performer/progress", WEEK4)).data.stats;
     expect(stats.streak).toBe(0);
     expect(stats.level).toBe(2);
     expect(stats.totalSessions).toBe(2);
+    expect(stats.firstWeek).toBe("2026-11-23");
     expect(stats.weeks.filter((w: any) => w.done).length).toBe(2);
   });
 });
@@ -313,7 +357,7 @@ describe("reactions, messages and photos", () => {
     const r = await admin.post("/messages", { to: [ids.Mamma, ids.Pappa], text: "Husk hvorfor dere gjør dette!" });
     expect(r.data.sent).toBe(2);
     for (const who of [mamma, pappa]) {
-      expect((await who.get("/performer/home")).data.latestMessage.text).toBe("Husk hvorfor dere gjør dette!");
+      expect((await who.get("/performer/home")).data.latestMessage).toMatchObject({ text: "Husk hvorfor dere gjør dette!", read: false });
     }
     expect((await admin.post("/messages", { to: [], text: "x" })).status).toBe(400);
     expect((await admin.post("/messages", { to: [ids.Mamma], text: "" })).status).toBe(400);
@@ -333,7 +377,7 @@ describe("reactions, messages and photos", () => {
     const pappaSession = (await pappa.get("/performer/home")).data.session.id;
     expect((await mamma.post("/completions", { sessionId: (await mamma.get("/performer/home")).data.session.id, photoId })).status).toBe(400);
 
-    expect((await pappa.post("/completions", { sessionId: pappaSession, photoId })).status).toBe(200);
+    expect((await pappa.post("/completions", { sessionId: pappaSession, photoId }, WEEK2)).status).toBe(200);
     expect((await admin.get(`/photos/${photoId}`)).status).toBe(200);
     expect((await kari.get(`/photos/${photoId}`)).status).toBe(200);
     expect((await mamma.get(`/photos/${photoId}`)).status).toBe(404);
@@ -349,25 +393,103 @@ describe("reactions, messages and photos", () => {
 });
 
 describe("reminders, inbox and push", () => {
-  it("reminds only those who have not trained this week", async () => {
-    const thursday = "2026-12-17T07:00:00Z";
-    const r = await fetch(BASE + "/dev/reminders", { method: "POST", headers: { "X-Test-Now": thursday } });
-    const sent = (await r.json()).sent;
-    expect(sent).toBeGreaterThanOrEqual(2); // Mamma and Pappa have not trained in that week
-    const again = await (await fetch(BASE + "/dev/reminders", { method: "POST", headers: { "X-Test-Now": thursday } })).json();
-    expect(again.sent).toBe(0); // once a day at most
+  async function reminders(date: string) {
+    const response = await fetch(BASE + "/dev/reminders", {
+      method: "POST", headers: { "X-Test-Now": date + "T07:00:00Z" },
+    });
+    return (await response.json()).sent;
+  }
+
+  it("uses each suggested day, skips completed workouts and retries safely", async () => {
+    expect(await reminders("2026-11-24")).toBe(0); // Mamma already completed week one.
+    expect(await reminders("2026-12-14")).toBe(0);
+    expect(await reminders("2026-12-15")).toBe(1);
+    expect(await reminders("2026-12-15")).toBe(0);
+    expect(await reminders("2026-12-17")).toBe(1);
+    expect(await reminders("2026-12-20")).toBe(2);
+    expect(await reminders("2026-12-20")).toBe(0);
+  });
+
+  it("skips the Sunday fallback after a Saturday reminder", async () => {
+    const path = `/programs/${ids.Pappa}`;
+    const { session, weeksPerLevel, revision } = (await kari.get(path)).data;
+    const setDay = (suggestedWeekday: number, version: number) => kari.put(path, {
+      revision: version,
+      sessionName: session.name, exercises: session.exercises, weeksPerLevel, suggestedWeekday,
+    });
+    expect((await setDay(5, revision)).status).toBe(200);
+    try {
+      expect(await reminders("2026-12-26")).toBe(1);
+      expect(await reminders("2026-12-27")).toBe(1); // Only Mamma.
+      const notifications = (await pappa.get("/notifications")).data;
+      const latest = notifications.find((n: { kind: string }) => n.kind === "reminder");
+      expect(latest.createdAt).toBe("2026-12-26 07:00:00");
+    } finally {
+      await setDay(session.suggestedWeekday, revision + 1);
+    }
   });
 
   it("marks the inbox read", async () => {
     expect((await mamma.get("/notifications/latest")).data.unread).toBeGreaterThan(0);
     await mamma.post("/notifications/read");
     expect((await mamma.get("/notifications/latest")).data.unread).toBe(0);
+    expect((await mamma.get("/performer/home")).data.latestMessage.read).toBe(true);
+    expect((await pappa.get("/performer/home")).data.latestMessage.read).toBe(false);
   });
 
   it("only accepts real push services", async () => {
     expect((await mamma.post("/push/subscribe", { endpoint: "https://evil.example.com/x" })).status).toBe(400);
     expect((await mamma.post("/push/subscribe", { endpoint: "http://fcm.googleapis.com/fcm/send/abc" })).status).toBe(400);
     expect((await mamma.post("/push/subscribe", { endpoint: "https://fcm.googleapis.com/fcm/send/abc" })).status).toBe(200);
+  });
+});
+
+describe("optional workouts", () => {
+  it("keeps extra logs private unless shared with a specific trainer", async () => {
+    const path = "/performer/extra";
+    expect((await mamma.post(path, { activity: "Tur", trainer: other.id })).status).toBe(403);
+    expect((await mamma.post(path, { activity: "Tur" })).status).toBe(200);
+    expect((await mamma.post(path, { activity: "Yoga", note: "20 min", trainer: kari.id })).status).toBe(200);
+    const detail = "/instructor/performers/" + ids.Mamma;
+    expect((await admin.get(detail)).data.extras).toEqual([]);
+    expect((await kari.get(detail)).data.extras).toMatchObject([{ activity: "Yoga", note: "20 min" }]);
+    expect((await kari.get("/notifications")).data.some((n: any) => n.body === "Yoga")).toBe(true);
+    expect((await admin.get("/notifications")).data.some((n: any) => n.body === "Yoga")).toBe(false);
+    const progress = (await mamma.get("/performer/progress", WEEK4)).data;
+    expect(progress.extras).toHaveLength(2);
+    expect(progress.extraCount).toBe(2);
+    expect(progress.stats.doneThisWeek).toBe(false);
+  });
+
+  it("requires each planned session and preserves earlier weeks after schedule changes", async () => {
+    const path = "/programs/" + ids.Mamma;
+    const {revision, session} = (await admin.get(path)).data;
+    const add = {revision, sessionId: "new", sessionName: "Ekstra styrke", suggestedWeekday: 4,
+      weeksPerLevel: 2, exercises: [{name:"Utfall"}]};
+    expect((await admin.req("PUT", path, add, {now: WEEK4})).status).toBe(200);
+    expect((await admin.req("PUT", path, add, {now: WEEK4})).status).toBe(409);
+    const home = () => mamma.get("/performer/home", WEEK4).then(r => r.data);
+    const second = (await home()).others[0];
+    expect(second.name).toBe(add.sessionName);
+    expect((await mamma.post("/checkoffs", {exerciseId:second.exercises[0].id, done:true}, WEEK4)).status).toBe(200);
+    const detail = (await admin.get("/instructor/performers/" + ids.Mamma, WEEK4)).data;
+    expect(detail.sessions.find((s:any) => s.id === second.id)).toMatchObject({checked:1, total:1});
+    expect(detail.sessions.find((s:any) => s.id === session.id).checked).toBe(0);
+    expect((await mamma.post("/completions", {sessionId: second.id}, WEEK4)).data.stats.doneThisWeek).toBe(false);
+    expect((await home()).session.id).toBe(session.id);
+    const status = async () => (await admin.get("/instructor/overview", WEEK4)).data.performers.find((x: any) => x.id === ids.Mamma);
+    expect(await status()).toMatchObject({planned: 2, finished: 1, doneThisWeek: false});
+    expect((await mamma.post("/completions", {sessionId: session.id}, WEEK4)).data.stats.doneThisWeek).toBe(true);
+    expect(await status()).toMatchObject({doneThisWeek:true, unanswered:2});
+    const latest = (await status()).completion.id;
+    expect((await admin.post("/reactions", {completionId:latest, kind:"Sterkt!"}, WEEK4)).status).toBe(200);
+    expect(await status()).toMatchObject({unanswered:1, completion:{reactions:1}});
+    expect((await home()).stats.weeks.filter((w: any) => w.done)).toHaveLength(3);
+    const remove = path + "/sessions/" + second.id + "?revision=" + (revision+1);
+    expect((await admin.req("DELETE", remove, undefined, {now: WEEK4})).status).toBe(200);
+    expect((await home()).others).toEqual([]);
+    expect((await mamma.post("/completions", {sessionId: second.id}, WEEK4)).status).toBe(404);
+    expect((await home()).stats.weeks.filter((w: any) => w.done)).toHaveLength(3);
   });
 });
 
@@ -389,6 +511,24 @@ describe("admin", () => {
 });
 
 describe("the page itself", () => {
+
+  it("declares standalone display with both icon sizes", async () => {
+    const manifest = await (await fetch(BASE + "/manifest.webmanifest")).json();
+    expect(manifest).toMatchObject({ display: "standalone", start_url: "/", scope: "/" });
+    expect(manifest.icons.map((icon: { sizes: string }) => icon.sizes)).toEqual(["192x192", "512x512"]);
+  });
+
+  it("serves both local fonts and includes them in the offline cache", async () => {
+    const worker = await (await fetch(BASE + "/sw.js")).text();
+    const css = await (await fetch(BASE + "/app.css")).text();
+    for (const path of ["/work-sans.woff2", "/alfa-slab-one.woff2"]) {
+      const response = await fetch(BASE + path);
+      expect(response.headers.get("content-type")).toBe("font/woff2");
+      expect(new TextDecoder().decode((await response.arrayBuffer()).slice(0, 4))).toBe("wOF2");
+      expect(worker).toContain(path);
+      expect(css).toContain(path);
+    }
+  });
 
   it("serves the app with strict security headers", async () => {
     const r = await fetch(BASE + "/");

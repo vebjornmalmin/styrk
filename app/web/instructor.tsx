@@ -1,9 +1,12 @@
-import { useEffect, useState } from "preact/hooks";
-import { api } from "./api";
-import { errorText, Failed, Header, Icon, initial, Loading, PhotoButton, toast, uker, useData, when, WEEKDAYS_SHORT } from "./ui";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { api, ApiError } from "./api";
+import { ExerciseField, ExtraHistory, type Extra, errorText, Failed, Header, Icon, initial, Loading, PhotoButton, toast, uker, useData, when, WEEKDAYS, WEEKDAYS_SHORT } from "./ui";
 import { InstallCard, PushCard } from "./notify";
 
 interface OverviewPerformer {
+  unanswered: number;
+  planned: number;
+  finished: number;
   id: number;
   name: string;
   streak: number;
@@ -13,12 +16,28 @@ interface OverviewPerformer {
   needsSetup: boolean;
 }
 
-export function Overview({ vapidKey }: { vapidKey: string | null }) {
+export function Overview({ vapidKey, scroll, filter, setFilter }: { filter: string; setFilter: (value: string) => void; vapidKey: string | null; scroll: { current: number } }) {
   const { data, error, reload } = useData<{ weekNumber: number; performers: OverviewPerformer[] }>("/instructor/overview");
+  useLayoutEffect(() => {
+    if (!data) return;
+    window.scrollTo(0, scroll.current);
+    const remember = () => { scroll.current = window.scrollY; };
+    window.addEventListener("scroll", remember);
+    return () => window.removeEventListener("scroll", remember);
+  }, [!!data, scroll]);
   if (error) return <Failed error={error} retry={reload} />;
   if (!data) return <Loading />;
-  const done = data.performers.filter((p) => p.doneThisWeek).length;
-  const total = data.performers.length;
+  const active = data.performers.filter((p) => !p.needsSetup);
+  const done = active.filter((p) => p.doneThisWeek).length;
+  const total = active.length;
+  const groups: Record<string, [string, OverviewPerformer[]]> = {
+    all: ["Alle deltakere", data.performers],
+    setup: ["Mangler plan", data.performers.filter(p => p.needsSetup)],
+    pending: ["Ikke i mål", active.filter(p => !p.doneThisWeek)],
+    react: ["Uten reaksjon", active.filter(p => p.unanswered > 0)],
+    done: ["I mål", active.filter(p => p.doneThisWeek)],
+  };
+  const visible = groups[filter][1];
   return (
     <div class="screen">
       <div>
@@ -27,33 +46,43 @@ export function Overview({ vapidKey }: { vapidKey: string | null }) {
       </div>
 
       {total > 0 ? (
-        <section class="card teal row" style={{ gap: "14px" }}>
-          <span style={{ fontFamily: "var(--slab)", fontSize: "44px", lineHeight: 1, color: "var(--mustard)" }}>{done}/{total}</span>
-          <p style={{ fontSize: "17px", lineHeight: 1.35 }}>har gjort ukens økt. Uka varer til søndag.</p>
+        <section class="card teal row" style={{ gap: "14px", flexWrap: "wrap" }}>
+          <span style={{ whiteSpace: "nowrap", fontFamily: "var(--slab)", fontSize: "2.75rem", lineHeight: 1, color: "var(--mustard)" }}>{done}/{total}</span>
+          <p style={{ flex: "1 1 9rem", fontSize: "1.0625rem", lineHeight: 1.35 }}>med treningsplan har nådd ukemålet.</p>
+        </section>
+      ) : data.performers.length ? (
+        <section class="card teal stack">
+          <h2>Første økt</h2>
+          <p>Velg en deltaker for å sette opp den første økta.</p>
         </section>
       ) : (
         <section class="card teal stack">
-          <h2 style={{ fontSize: "22px" }}>Velkommen!</h2>
+          <h2 style={{ fontSize: "1.375rem" }}>Velkommen!</h2>
           <p>Start med å invitere den første deltakeren. Du får en lenke du kan sende på SMS.</p>
         </section>
       )}
 
-      {data.performers.map((p) => (
-        <a class="card stack" href={p.needsSetup ? `#/i/p/${p.id}/edit` : `#/i/p/${p.id}`} style={{ textDecoration: "none", color: "inherit" }}>
+      {data.performers.length > 1 && <select class="input" aria-label="Vis deltakere" value={filter} onChange={e => setFilter(e.currentTarget.value)}>
+        {Object.entries(groups).map(([id, [label, people]]) =>
+          <option value={id}>{label} ({people.length})</option>)}
+      </select>}
+      {!visible.length && data.performers.length > 0 && <button class="btn" onClick={() => setFilter("all")}>Ingen treff · Vis alle</button>}
+      {visible.map((p) => (
+        <a key={p.id} class="card stack" href={p.needsSetup ? `#/i/p/${p.id}/edit` : `#/i/p/${p.id}`} style={{ textDecoration: "none", color: "inherit" }}>
           <div class="row">
-            <span class={`avatar ${p.doneThisWeek ? "" : ""}`} style={p.doneThisWeek ? {} : { background: "var(--paper)" }}>{initial(p.name)}</span>
+            <span class="avatar" style={p.doneThisWeek ? {} : { background: "var(--paper)" }}>{initial(p.name)}</span>
             <div class="grow">
-              <p style={{ fontFamily: "var(--slab)", fontSize: "20px" }}>{p.name}</p>
-              <p class="muted small">{uker(p.streak)} på rad · nivå {p.level}</p>
+              <p style={{ fontFamily: "var(--slab)", fontSize: "1.25rem" }}>{p.name}</p>
+              {!p.needsSetup && <p class="muted small">{p.planned > 1 && `${p.finished}/${p.planned} økter · `}{uker(p.streak)} på rad · nivå {p.level}</p>}
             </div>
             <Icon.next />
           </div>
           {p.needsSetup ? (
             <div class="card flat dashed small" style={{ padding: "8px 12px", fontWeight: 600 }}>Sett opp ukens økt for {p.name}</div>
           ) : p.completion ? (
-            <div class="row" style={{ background: p.completion.reactions ? "var(--teal)" : "var(--tomato)", color: "var(--card)", border: "2px solid var(--ink)", borderRadius: "10px", padding: "8px 12px", fontWeight: 600 }}>
+            <div class="row" style={{ background: p.unanswered ? "var(--tomato)" : "var(--teal)", color: "var(--card)", border: "2px solid var(--ink)", borderRadius: "10px", padding: "8px 12px", fontWeight: 600 }}>
               <Icon.check size={18} />
-              <span class="grow">Gjort {when(p.completion.at)}{p.completion.reactions ? "" : ". Gi en reaksjon!"}</span>
+              <span class="grow">{p.unanswered ? `${p.unanswered} ${p.unanswered === 1 ? "økt" : "økter"} uten reaksjon` : "Gjort " + when(p.completion.at)}</span>
             </div>
           ) : (
             <div class="card flat dashed small muted" style={{ padding: "8px 12px", borderColor: "var(--line)" }}>Ikke gjort ennå denne uka</div>
@@ -62,8 +91,8 @@ export function Overview({ vapidKey }: { vapidKey: string | null }) {
       ))}
 
       <div class="grid2">
-        <a class="btn dashed" href="#/i/message" style={{ fontSize: "16px" }}><Icon.chat /> Melding</a>
-        <a class="btn dashed" href="#/i/invite" style={{ fontSize: "16px" }}><Icon.plus /> Inviter</a>
+        <a class="btn dashed" href="#/i/message" style={{ fontSize: "1rem" }}><Icon.chat /> Melding</a>
+        <a class="btn dashed" href="#/i/invite" style={{ fontSize: "1rem" }}><Icon.plus /> Inviter</a>
       </div>
       <PushCard vapidKey={vapidKey} text="Få beskjed når noen har trent." />
       <InstallCard />
@@ -72,14 +101,17 @@ export function Overview({ vapidKey }: { vapidKey: string | null }) {
 }
 
 interface Detail {
+  extras: Extra[];
   id: number;
   name: string;
-  stats: { streak: number; level: number; doneThisWeek: boolean; progress: number; weeksPerLevel: number };
+  sessions: {id: number; name: string; day: number; done: boolean; checked: number; total: number}[];
+  stats: { current: string; streak: number; level: number; doneThisWeek: boolean; progress: number; weeksPerLevel: number };
   instructors: { id: number; name: string }[];
   exerciseCount: number;
-  checkedThisWeek: number;
   completions: {
     id: number;
+    weekStart: string;
+    sessionId: number;
     weekNumber: number;
     at: string;
     photoId: number | null;
@@ -91,14 +123,18 @@ const REACTIONS = ["Sterkt!", "Bra jobba!", "Stolt av deg!"];
 
 export function PerformerDetail({ id, meId }: { id: string; meId: number }) {
   const { data: d, error, reload } = useData<Detail>(`/instructor/performers/${id}`);
+  const [selected, select] = useState<number>();
   const [kind, setKind] = useState(REACTIONS[0]);
   const [comment, setComment] = useState("");
+  const [uploading, setUploading] = useState(false);
   const [photoId, setPhotoId] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   if (error) return <Failed error={error} retry={reload} />;
   if (!d) return <Loading />;
-  const latest = d.completions[0];
-  const thisWeek = d.stats.doneThisWeek ? latest : null;
+  const completed = d.completions.filter((x) => x.weekStart === d.stats.current && d.sessions.some(s => s.id === x.sessionId));
+  const thisWeek = completed.find(x => x.id === selected) ?? completed.find(x => !x.reactions.length) ?? completed[0];
+  const target = d.sessions.find(s => s.id === thisWeek?.sessionId);
+  const multi = d.sessions.length > 1;
   const others = d.instructors.filter((i) => i.id !== meId);
 
   const send = async () => {
@@ -106,6 +142,7 @@ export function PerformerDetail({ id, meId }: { id: string; meId: number }) {
     setBusy(true);
     try {
       await api.post("/reactions", { completionId: thisWeek.id, kind, comment, photoId });
+      select(thisWeek.id);
       toast(`Sendt til ${d.name}`);
       setComment("");
       setPhotoId(null);
@@ -123,7 +160,7 @@ export function PerformerDetail({ id, meId }: { id: string; meId: number }) {
 
       <div class="card flat row" style={{ padding: "8px 12px" }}>
         <div class="row" style={{ gap: 0 }} aria-hidden="true">
-          <span class="avatar sm" style={{ fontFamily: "var(--sans)", fontSize: "12px", fontWeight: 700 }}>Du</span>
+          <span class="avatar sm" style={{ fontFamily: "var(--sans)", fontSize: "0.75rem", fontWeight: 700 }}>Du</span>
           {others.map((o) => <span class="avatar sm teal" style={{ marginLeft: "-8px" }}>{initial(o.name)}</span>)}
         </div>
         <p class="small">
@@ -133,10 +170,18 @@ export function PerformerDetail({ id, meId }: { id: string; meId: number }) {
 
       <section class="card teal stack" style={{ gap: "6px" }}>
         <p class="label">Denne uka</p>
+        {multi && d.sessions.map(s => <a class="btn on-teal" href={`#/i/p/${id}/edit?session=${s.id}`}>
+          {s.done && <Icon.check />}{WEEKDAYS_SHORT[s.day]} · {s.name} <Icon.pencil />
+        </a>)}
+        {completed.length > 1 && <label>Vis og reager på
+          <select class="input" value={thisWeek.id} disabled={busy || uploading || !!comment || !!photoId} onChange={e => select(Number(e.currentTarget.value))}>
+            {completed.map(c => <option value={c.id}>{d.sessions.find(s => s.id === c.sessionId)?.name}</option>)}
+          </select>
+        </label>}
         {thisWeek ? (
           <>
-            <p style={{ fontFamily: "var(--slab)", fontSize: "20px" }}>Gjennomført {when(thisWeek.at)}</p>
-            <p class="muted">Huket av {d.checkedThisWeek} av {d.exerciseCount} øvelser</p>
+            <p style={{fontWeight: 600}}>Gjennomført {when(thisWeek.at)}</p>
+            <p class="muted">Huket av {target?.checked} av {target?.total} øvelser</p>
             {thisWeek.photoId && <img class="photo-big" style={{ marginTop: "6px" }} src={`/api/photos/${thisWeek.photoId}`} alt={`Bilde ${d.name} la ved økta`} />}
             {thisWeek.reactions.map((r) => (
               <p class="small" style={{ marginTop: "4px" }}>
@@ -151,7 +196,7 @@ export function PerformerDetail({ id, meId }: { id: string; meId: number }) {
 
       {thisWeek && (
         <section class="card stack">
-          <h2 style={{ fontSize: "19px" }}>Gi en reaksjon</h2>
+          <h2 style={{ fontSize: "1.1875rem" }}>Gi en reaksjon{multi && " · " + target?.name}</h2>
           <div class="wrap" role="group" aria-label="Reaksjon">
             {REACTIONS.map((r) => (
               <button class="chip" aria-pressed={kind === r} onClick={() => setKind(r)}>{r}</button>
@@ -161,14 +206,16 @@ export function PerformerDetail({ id, meId }: { id: string; meId: number }) {
             <label for="kommentar">Kommentar (valgfritt)</label>
             <input id="kommentar" class="input" maxLength={500} placeholder="F.eks. «Så stolt av deg!»" value={comment} onInput={(e) => setComment((e.target as HTMLInputElement).value)} />
           </div>
-          <PhotoButton photoId={photoId} onChange={setPhotoId} />
-          <button class="btn primary block" onClick={send} disabled={busy}>Send til {d.name}</button>
+          <PhotoButton onBusy={setUploading} photoId={photoId} onChange={setPhotoId} />
+          <button class="btn primary block" onClick={send} disabled={busy || uploading}>Send til {d.name}</button>
         </section>
       )}
 
-      <div class="grid2" style={{ marginTop: "auto" }}>
-        <a class="btn yellow" href={`#/i/message?to=${d.id}`} style={{ fontSize: "16px" }}><Icon.chat /> Send melding</a>
-        <a class="btn" href={`#/i/p/${d.id}/edit`} style={{ fontSize: "16px" }}><Icon.pencil /> Endre økta</a>
+      <ExtraHistory rows={d.extras} />
+      {d.sessions.length < 7 && d.exerciseCount > 0 && <a class="btn dashed" href={`#/i/p/${id}/edit?session=new`}><Icon.plus /> Legg til økt</a>}
+      <div class={multi ? "stack" : "grid2"} style={{ marginTop: "auto" }}>
+        <a class="btn yellow" href={`#/i/message?to=${d.id}`} style={{ fontSize: "1rem" }}><Icon.chat /> Send melding</a>
+        {!multi && <a class="btn" href={`#/i/p/${d.id}/edit`} style={{ fontSize: "1rem" }}><Icon.pencil /> Endre økta</a>}
       </div>
       <NewPhoneLink userId={d.id} name={d.name} />
     </div>
@@ -183,31 +230,164 @@ interface Exercise {
   howTo: string;
 }
 
-export function EditSession({ id }: { id: string }) {
-  const { data, error, reload } = useData<{
-    performerName: string;
-    weeksPerLevel: number;
-    session: { name: string; suggestedWeekday: number; exercises: Exercise[] } | null;
-  }>(`/programs/${id}`);
-  const [form, setForm] = useState<{ name: string; day: number; weeks: number; exercises: Exercise[] } | null>(null);
+interface Program {
+  revision: number;
+  days: number[];
+  performerName: string;
+  weeksPerLevel: number;
+  session: { id: number; name: string; suggestedWeekday: number; exercises: Exercise[] } | null;
+}
+
+interface People {
+  performers: { id: number; name: string; ready: number }[];
+}
+
+function CopyWorkout({ id, onCopy }: { id: string | null; onCopy: (session: NonNullable<Program["session"]>) => void }) {
+  const { data } = useData<People>("/instructor/people");
+  const sources = data?.performers.filter((p) => p.ready && String(p.id) !== id);
+  const [loading, setLoading] = useState(false);
+  const pending = useRef<AbortController | null>(null);
+  useEffect(() => () => pending.current?.abort(), []);
+  if (!sources?.length) return null;
+
+  const copy = async (source: string) => {
+    if (!source) return;
+    setLoading(true);
+    const { signal } = pending.current = new AbortController();
+    try {
+      const { session } = await api.get<Program>(`/programs/${source}`, signal);
+      if (signal.aborted) return;
+      if (session?.exercises.length) onCopy(session);
+      else toast("Økta er tom");
+    } catch (e) {
+      if (!signal.aborted) toast(errorText(e));
+    } finally {
+      if (!signal.aborted) setLoading(false);
+    }
+  };
+
+  return (
+    <select class="input" aria-label="Kopier økt fra" disabled={loading} value=""
+      onChange={(e) => copy(e.currentTarget.value)}>
+      <option value="">{loading ? "Henter økt …" : "Kopier økt fra …"}</option>
+      {sources.map((p) => <option value={p.id}>{p.name}</option>)}
+    </select>
+  );
+}
+
+interface WorkoutForm {
+  name: string;
+  day: number;
+  weeks: number;
+  exercises: Exercise[];
+}
+
+const blankExercise = (): Exercise => ({ name: "", dose: "3 × 10", weight: "", howTo: "" });
+
+function untouched(e: Exercise) {
+  return !e.id && !e.name.trim() && !e.weight.trim() && !e.howTo.trim() && e.dose === blankExercise().dose;
+}
+
+const missingName = (e: Exercise) => !e.name.trim() && !untouched(e);
+
+function DraftChanges({ draft, saved }: { draft: WorkoutForm; saved: WorkoutForm }) {
+  const changes: import("preact").VNode[] = [];
+  function compare(label: string, mine?: string, latest?: string) {
+    if (mine !== latest) changes.push(<li>{label} · <mark>{mine || "–"}</mark> → {latest || "–"}</li>);
+  }
+  compare("Navn", draft.name, saved.name);
+  compare("Dag", WEEKDAYS[draft.day], WEEKDAYS[saved.day]);
+  compare("Uker per nivå", String(draft.weeks), String(saved.weeks));
+  for (let i = 0; i < Math.max(draft.exercises.length, saved.exercises.length); i++) {
+    const a = draft.exercises[i], b = saved.exercises[i];
+    const row = `Øvelse ${i + 1}`;
+    compare(row, a?.name, b?.name);
+    compare(row + " · Sett × reps", a?.dose, b?.dose);
+    compare(row + " · Vekt", a?.weight, b?.weight);
+    compare(row + " · Forklaring", a?.howTo, b?.howTo);
+  }
+  return changes.length ? <>
+    <p>Utkastet ditt er markert. Pilen viser hva som er lagret. Overfør det du vil beholde.</p>
+    <ul style={{ overflowWrap: "anywhere" }}>{changes}</ul>
+  </> : <p>Utkastet og den lagrede økta er like.</p>;
+}
+
+export function EditSession({ id, owner, target }: { id: string; owner: number; target: string | null }) {
+  const adding = target === "new";
+  const { data, error, reload } = useData<Program>(`/programs/${id}${target ? "?session=" + encodeURIComponent(target) : ""}`);
+  const [form, setForm] = useState<WorkoutForm | null>(null);
+  const [conflict, setConflict] = useState<WorkoutForm | null>(null);
+  const conflictPanel = useRef<HTMLDetailsElement>(null);
+  const focusNew = useRef(false);
+  const nameInput = useRef<HTMLInputElement>(null);
+  const [undo, setUndo] = useState<{ before: typeof form; after: typeof form; label: string; index: number } | null>(null);
   const [editing, setEditing] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
 
+  const draftKey = `styrk-edit-${owner}-${id}` + (target ? "-" + target : "");
+  const [original, setOriginal] = useState<typeof form>(null);
   useEffect(() => {
-    if (data && !form) {
-      setForm({
-        name: data.session?.name ?? "Ukens økt",
-        day: data.session?.suggestedWeekday ?? 1,
-        weeks: data.weeksPerLevel,
-        exercises: data.session?.exercises ?? [],
-      });
-      if (!data.session?.exercises.length) setEditing(-1);
+    if (!data) return;
+    const initial = {
+      name: data.session?.name ?? (adding ? `Økt ${data.days.length + 1}` : "Ukens økt"),
+      day: data.session?.suggestedWeekday ?? (adding ? WEEKDAYS.findIndex((_, i) => !data.days.includes(i)) : 1),
+      weeks: data.weeksPerLevel,
+      exercises: data.session?.exercises.length ? data.session.exercises : [blankExercise()],
+    };
+    setOriginal(initial);
+    const saved = sessionStorage.getItem(draftKey);
+    const draft = saved ? JSON.parse(saved) : null;
+    const matches = draft && draft.base === JSON.stringify(initial) && (draft.revision ?? data.revision) === data.revision;
+    const next = matches ? draft.form : initial;
+    setConflict(matches ? draft.conflict : draft?.form);
+    setForm(next);
+    setUndo(null);
+    setEditing(next.exercises.findIndex((e: Exercise) => !e.name.trim()));
+    if (matches && !draft.conflict) toast("Utkast hentet");
+  }, [data, draftKey]);
+
+  useEffect(() => {
+    if (conflict) conflictPanel.current?.scrollIntoView({ block: "start" });
+  }, [conflict]);
+
+  useLayoutEffect(() => {
+    if (focusNew.current && nameInput.current) {
+      focusNew.current = false;
+      nameInput.current.focus();
     }
-  }, [data]);
+  }, [editing, form?.exercises.length]);
+
+  const dirty = form && original && JSON.stringify(form) !== JSON.stringify(original);
+  const pendingDraft = useRef<(() => void) | null>(null);
+  const flushDraft = () => {
+    pendingDraft.current?.();
+    pendingDraft.current = null;
+  };
+  useLayoutEffect(() => {
+    if (!form || !original || !data) return;
+    pendingDraft.current = () => {
+      if (dirty || conflict) sessionStorage.setItem(draftKey, JSON.stringify({
+        base: JSON.stringify(original), revision: data.revision, form, conflict,
+      }));
+      else sessionStorage.removeItem(draftKey);
+    };
+    const timer = window.setTimeout(flushDraft, 250);
+    return () => clearTimeout(timer);
+  }, [form, original, draftKey, conflict]);
+  useLayoutEffect(() => {
+    window.addEventListener("pagehide", flushDraft);
+    document.addEventListener("visibilitychange", flushDraft);
+    return () => {
+      window.removeEventListener("pagehide", flushDraft);
+      document.removeEventListener("visibilitychange", flushDraft);
+      flushDraft();
+    };
+  }, [draftKey]);
 
   if (error) return <Failed error={error} retry={reload} />;
   if (!data || !form) return <Loading />;
 
+  const empty = !form.exercises.length || (form.exercises.length === 1 && untouched(form.exercises[0]));
   const setEx = (i: number, patch: Partial<Exercise>) =>
     setForm({ ...form, exercises: form.exercises.map((e, j) => (j === i ? { ...e, ...patch } : e)) });
   const move = (i: number, dir: number) => {
@@ -216,26 +396,62 @@ export function EditSession({ id }: { id: string }) {
     list.splice(i + dir, 0, item);
     setForm({ ...form, exercises: list });
   };
+  const reversible = (after: typeof form, label: string, index = -1) => {
+    setUndo({ before: form, after, label, index });
+    setForm(after);
+    setEditing(null);
+  };
+  const renderUndo = (index: number) => {
+    if (undo?.after !== form || undo.index !== index) return null;
+    return (
+      <button class="btn undo-edit" onClick={() => {
+        setForm(undo.before);
+        setUndo(null);
+      }}>{undo.label}</button>
+    );
+  };
+  const duplicate = (index: number) => {
+    const { name, dose, weight, howTo } = form.exercises[index];
+    const exercises = [...form.exercises];
+    exercises.splice(index + 1, 0, { name, dose, weight, howTo });
+    reversible({ ...form, exercises }, "Angre kopiering", index + 2);
+  };
   const add = () => {
-    setForm({ ...form, exercises: [...form.exercises, { name: "", dose: "3 × 10", weight: "", howTo: "" }] });
+    focusNew.current = true;
+    setForm({ ...form, exercises: [...form.exercises, blankExercise()] });
     setEditing(form.exercises.length);
   };
 
   const save = async () => {
+    const missing = form.exercises.findIndex(missingName);
+    if (missing >= 0) {
+      if (editing === missing) nameInput.current?.focus();
+      else {
+        focusNew.current = true;
+        setEditing(missing);
+      }
+      return;
+    }
     const exercises = form.exercises.filter((e) => e.name.trim());
     if (!exercises.length) return toast("Legg til minst én øvelse");
+    flushDraft();
     setBusy(true);
     try {
       await api.put(`/programs/${id}`, {
+        revision: data.revision,
+        sessionId: adding ? "new" : data.session?.id,
         sessionName: form.name,
         suggestedWeekday: form.day,
         weeksPerLevel: form.weeks,
         exercises,
       });
+      pendingDraft.current = null;
+      sessionStorage.removeItem(draftKey);
       toast("Lagret. Gjelder fra nå.");
       history.back();
     } catch (e) {
-      toast(errorText(e));
+      if (e instanceof ApiError && e.status === 409) await reload();
+      else toast(errorText(e));
     } finally {
       setBusy(false);
     }
@@ -243,8 +459,30 @@ export function EditSession({ id }: { id: string }) {
 
   return (
     <div class="screen">
-      <Header title="Ukens økt" back={`#/i/p/${id}`} sub={`for ${data.performerName}`} />
+      <Header title={adding ? "Ny økt" : "Ukens økt"} back={`#/i/p/${id}`} sub={`for ${data.performerName}`} />
 
+      {conflict && (
+        <details ref={conflictPanel} class="card" open>
+          <summary>Økta er endret. Se utkastet ditt</summary>
+          <DraftChanges draft={conflict} saved={original!} />
+        </details>
+      )}
+      {dirty && <button class="btn ghost" onClick={() => {
+        reversible(original, "Angre forkasting");
+        if (!data.session?.exercises.length) setEditing(0);
+      }}>Forkast utkast</button>}
+      {renderUndo(-1)}
+      {empty && (
+        <CopyWorkout id={adding ? null : id} onCopy={(session) => {
+          setForm((current) => current === form ? {
+            ...current,
+            name: session.name,
+            day: adding ? current.day : session.suggestedWeekday,
+            exercises: session.exercises.map(({ name, dose, weight, howTo }) => ({ name, dose, weight, howTo })),
+          } : current);
+          setEditing(null);
+        }} />
+      )}
       <div class="field">
         <label for="oktnavn">Navn på økta</label>
         <input id="oktnavn" class="input" maxLength={40} value={form.name} onInput={(e) => setForm({ ...form, name: (e.target as HTMLInputElement).value })} />
@@ -252,73 +490,95 @@ export function EditSession({ id }: { id: string }) {
 
       <section class="card stack" style={{ boxShadow: "4px 4px 0 var(--ink)" }}>
         <p style={{ fontWeight: 700 }}>Foreslått dag</p>
-        <div role="group" aria-label="Foreslått dag" style={{ display: "grid", gridTemplateColumns: "repeat(7, minmax(0, 1fr))", gap: "5px" }}>
+        <div role="group" aria-label="Foreslått dag" class="weekday-picker">
           {WEEKDAYS_SHORT.map((d, i) => (
-            <button class="chip" style={{ padding: 0, justifyContent: "center", borderRadius: "8px" }} aria-pressed={form.day === i} onClick={() => setForm({ ...form, day: i })}>{d}</button>
+            <button class="chip" aria-label={WEEKDAYS[i]} style={{ padding: 0, justifyContent: "center", borderRadius: "8px" }} aria-pressed={form.day === i} onClick={() => setForm({ ...form, day: i })}>{d}</button>
           ))}
         </div>
         <p class="muted small">Bare et forslag. Økta kan gjøres når som helst i uka.</p>
       </section>
 
       <p style={{ fontWeight: 700, marginTop: "4px" }}>Øvelser</p>
-      {form.exercises.map((e, i) =>
-        editing === i ? (
-          <section class="card stack" style={{ boxShadow: "4px 4px 0 var(--ink)" }}>
-            <div class="field">
-              <label for={`n${i}`}>Øvelse</label>
-              <input id={`n${i}`} class="input" maxLength={60} placeholder="F.eks. Knebøy" value={e.name} onInput={(ev) => setEx(i, { name: (ev.target as HTMLInputElement).value })} />
-            </div>
-            <div class="grid2">
+      {form.exercises.map((e, i) => (
+        <>
+          {renderUndo(i)}
+          {editing === i ? (
+            <section class="card stack" style={{ boxShadow: "4px 4px 0 var(--ink)" }}>
               <div class="field">
-                <label for={`d${i}`}>Sett × reps</label>
-                <input id={`d${i}`} class="input" maxLength={40} placeholder="3 × 10" value={e.dose} onInput={(ev) => setEx(i, { dose: (ev.target as HTMLInputElement).value })} />
+                <label for={`n${i}`}>Øvelse</label>
+                {missingName(e) && <span class="small" id="missing-name">Gi øvelsen et navn før du lagrer</span>}
+                <ExerciseField aria-describedby={missingName(e) ? "missing-name" : undefined} inputRef={nameInput} id={`n${i}`} maxLength={60} value={e.name} owner={owner} change={(name, item, old) => setEx(i, {
+                  name,
+                  dose: item && (!e.dose || e.dose === (old?.dose ?? blankExercise().dose)) ? item.dose : e.dose,
+                  howTo: item && (!e.howTo || e.howTo === old?.howTo) ? item.howTo : e.howTo,
+                })} />
+              </div>
+              <div class="grid2">
+                <div class="field">
+                  <label for={`d${i}`}>Sett × reps</label>
+                  <input id={`d${i}`} class="input" maxLength={40} placeholder="3 × 10" value={e.dose} onInput={(ev) => setEx(i, { dose: (ev.target as HTMLInputElement).value })} />
+                </div>
+                <div class="field">
+                  <label for={`w${i}`}>Vekt</label>
+                  <input id={`w${i}`} class="input" maxLength={30} placeholder="10 kg" value={e.weight} onInput={(ev) => setEx(i, { weight: (ev.target as HTMLInputElement).value })} />
+                </div>
               </div>
               <div class="field">
-                <label for={`w${i}`}>Vekt</label>
-                <input id={`w${i}`} class="input" maxLength={30} placeholder="10 kg" value={e.weight} onInput={(ev) => setEx(i, { weight: (ev.target as HTMLInputElement).value })} />
+                <label for={`h${i}`}>Kort forklaring</label>
+                <textarea id={`h${i}`} class="input" rows={2} maxLength={300} value={e.howTo} onInput={(ev) => setEx(i, { howTo: (ev.target as HTMLTextAreaElement).value })} />
               </div>
+              <div class="row exercise-tools">
+                <button class="btn" onClick={() => setEditing(null)}>Ferdig</button>
+                <button class="icon-btn square" aria-label="Flytt opp" disabled={i === 0} onClick={() => { move(i, -1); setEditing(i - 1); }}><Icon.up /></button>
+                <button class="icon-btn square" aria-label="Flytt ned" disabled={i === form.exercises.length - 1} onClick={() => { move(i, 1); setEditing(i + 1); }}><Icon.down /></button>
+                <button class="icon-btn square" aria-label="Slett øvelsen" onClick={() => reversible({ ...form, exercises: form.exercises.filter((_, j) => j !== i) }, "Angre sletting", i)}><Icon.trash /></button>
+              </div>
+            </section>
+          ) : (
+            <div class="ex exercise-row">
+              <div class="grow">
+                <p style={{ fontWeight: 700 }}>{e.name || "Uten navn"}</p>
+                <p class="muted small">{[e.dose, e.weight].filter(Boolean).join(" · ")}</p>
+              </div>
+              <button class="icon-btn" aria-label={`Kopier ${e.name}`} disabled={form.exercises.length >= 20} onClick={() => duplicate(i)}><Icon.copy /></button>
+              <button class="icon-btn" aria-label={`Endre ${e.name}`} onClick={() => setEditing(i)}><Icon.pencil /></button>
             </div>
-            <div class="field">
-              <label for={`h${i}`}>Kort forklaring</label>
-              <textarea id={`h${i}`} class="input" rows={2} maxLength={300} value={e.howTo} onInput={(ev) => setEx(i, { howTo: (ev.target as HTMLTextAreaElement).value })} />
-            </div>
-            <div class="row">
-              <button class="btn" onClick={() => setEditing(null)}>Ferdig</button>
-              <span class="grow" />
-              <button class="icon-btn square" aria-label="Flytt opp" disabled={i === 0} onClick={() => { move(i, -1); setEditing(i - 1); }}><Icon.up /></button>
-              <button class="icon-btn square" aria-label="Flytt ned" disabled={i === form.exercises.length - 1} onClick={() => { move(i, 1); setEditing(i + 1); }}><Icon.down /></button>
-              <button class="icon-btn square" aria-label="Slett øvelsen" onClick={() => { setForm({ ...form, exercises: form.exercises.filter((_, j) => j !== i) }); setEditing(null); }}><Icon.trash /></button>
-            </div>
-          </section>
-        ) : (
-          <div class="ex" style={{ minHeight: "52px", padding: "0 4px 0 12px" }}>
-            <p class="grow" style={{ fontWeight: 700 }}>{e.name || "Uten navn"}</p>
-            <p class="muted small">{[e.dose, e.weight].filter(Boolean).join(" · ")}</p>
-            <button class="icon-btn" style={{ border: 0, background: "transparent" }} aria-label={`Endre ${e.name}`} onClick={() => setEditing(i)}><Icon.pencil /></button>
-          </div>
-        ),
-      )}
-      <button class="btn dashed" onClick={add}><Icon.plus /> Legg til øvelse</button>
+          )}
+        </>
+      ))}
+      {renderUndo(form.exercises.length)}
+      <button class="btn dashed" disabled={form.exercises.length >= 20} onClick={add}><Icon.plus /> Legg til øvelse</button>
 
-      <section class="card flat row">
+      {!adding && <section class="card flat row level-settings">
         <div class="grow">
           <p style={{ fontWeight: 700 }}>Uker per nivå</p>
           <p class="muted small">Uker på rad før neste nivå</p>
         </div>
         <button class="icon-btn square" aria-label="Færre uker" onClick={() => setForm({ ...form, weeks: Math.max(1, form.weeks - 1) })}>−</button>
-        <span aria-live="polite" style={{ minWidth: "32px", textAlign: "center", fontFamily: "var(--slab)", fontSize: "22px" }}>{form.weeks}</span>
+        <span aria-live="polite" style={{ minWidth: "32px", textAlign: "center", fontFamily: "var(--slab)", fontSize: "1.375rem" }}>{form.weeks}</span>
         <button class="icon-btn square" aria-label="Flere uker" onClick={() => setForm({ ...form, weeks: Math.min(52, form.weeks + 1) })}>+</button>
-      </section>
-
+      </section>}
+      {adding && <p class="muted">Økta gjentas hver uke fra nå. Alle øktene teller for ukas mål.</p>}
       <button class="btn primary big block" onClick={save} disabled={busy}>{busy ? "Lagrer …" : "Lagre"}</button>
+      {data.session && data.days.length > 1 && <button class="btn ghost" disabled={busy} onClick={async () => {
+        if (!confirm("Fjerne denne økta fra ukeplanen? Tidligere uker beholdes.")) return;
+        setBusy(true);
+        try {
+          await api.del(`/programs/${id}/sessions/${data.session!.id}?revision=${data.revision}`);
+          pendingDraft.current = null;
+          sessionStorage.removeItem(draftKey);
+          history.back();
+        } catch (e) { toast(errorText(e)); setBusy(false); }
+      }}>Fjern fra ukeplanen</button>}
     </div>
   );
 }
 
 export function Message({ query }: { query: URLSearchParams }) {
-  const { data, error, reload } = useData<{ performers: { id: number; name: string }[] }>("/instructor/overview");
+  const { data, error, reload } = useData<People>("/instructor/people");
   const [to, setTo] = useState<number[]>(() => (query.get("to") || "").split(",").map(Number).filter(Boolean));
   const [text, setText] = useState("");
+  const [uploading, setUploading] = useState(false);
   const [photoId, setPhotoId] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   if (error) return <Failed error={error} retry={reload} />;
@@ -367,9 +627,9 @@ export function Message({ query }: { query: URLSearchParams }) {
         <label for="melding">Meldingen din</label>
         <textarea id="melding" class="input" rows={4} maxLength={1000} value={text} onInput={(e) => setText((e.target as HTMLTextAreaElement).value)} />
       </div>
-      <PhotoButton photoId={photoId} onChange={setPhotoId} />
+      <PhotoButton onBusy={setUploading} photoId={photoId} onChange={setPhotoId} />
       <p class="muted small">Hver mottaker får sitt eget varsel. Ingen ser hvem andre som fikk meldingen.</p>
-      <button class="btn primary big block" style={{ marginTop: "auto" }} onClick={send} disabled={busy}>
+      <button class="btn primary big block" style={{ marginTop: "auto" }} onClick={send} disabled={busy || uploading}>
         <Icon.send /> Send til {toLabel}
       </button>
     </div>
@@ -422,8 +682,8 @@ export function ShareLink({ title, url, hours, message }: { title: string; url: 
   return (
     <section class="card teal stack">
       <p class="label">Lenken er klar</p>
-      <p style={{ fontFamily: "var(--slab)", fontSize: "19px" }}>{title}</p>
-      <p style={{ padding: "10px 12px", borderRadius: "8px", background: "var(--teal-dark)", fontFamily: "ui-monospace, Menlo, monospace", fontSize: "14px", wordBreak: "break-all" }}>{url}</p>
+      <p style={{ fontFamily: "var(--slab)", fontSize: "1.1875rem" }}>{title}</p>
+      <p style={{ padding: "10px 12px", borderRadius: "8px", background: "var(--teal-dark)", fontFamily: "ui-monospace, Menlo, monospace", fontSize: "0.875rem", wordBreak: "break-all" }}>{url}</p>
       <p class="muted">Gjelder i {hours} timer og kan bare brukes én gang.</p>
       <div style={{ display: "grid", gridTemplateColumns: "2fr 1fr", gap: "8px" }}>
         <button class="btn yellow" onClick={share}><Icon.share /> Del lenken</button>
@@ -457,7 +717,7 @@ export function NewPhoneLink({ userId, name }: { userId: number; name: string })
     }
   };
   return (
-    <button class="btn ghost" style={{ fontSize: "15px" }} onClick={make} disabled={busy}>
+    <button class="btn ghost" style={{ fontSize: "0.9375rem" }} onClick={make} disabled={busy}>
       Ny telefon? Lag innloggingslenke
     </button>
   );
@@ -525,7 +785,7 @@ export function InviteScreen({ roles, back }: { roles: { id: string; label: stri
 
       {!!list?.length && (
         <section class="stack" style={{ gap: "8px" }}>
-          <h2 style={{ fontSize: "17px", fontFamily: "var(--sans)", fontWeight: 700 }}>Invitasjoner</h2>
+          <h2 style={{ fontSize: "1.0625rem", fontFamily: "var(--sans)", fontWeight: 700 }}>Invitasjoner</h2>
           {list.map((i) => (
             <div class={`card flat row ${i.status === "pending" ? "dashed" : ""}`} style={{ padding: "8px 8px 8px 14px" }}>
               <div class="grow">
