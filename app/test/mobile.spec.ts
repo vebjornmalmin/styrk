@@ -591,5 +591,39 @@ for (const engine of [chromium, webkit]) {
       await page.close();
       await coach.close();
     });
+
+    it("updates one upcoming session twice without changing the others", async () => {
+      const coach = await phone("Liv");
+      await coach.getByRole("link", {name: new RegExp(participant)}).tap();
+      const panel = coach.locator("details").filter({hasText:"Neste uke ·"});
+      await panel.waitFor();
+      if (!await panel.evaluate(el => el.hasAttribute("open"))) await panel.locator("summary").tap();
+      const others = panel.getByRole("link").filter({hasNotText:/Legg til|Rygg/});
+      const before = await others.allTextContents();
+      expect(before.length).toBeGreaterThan(0);
+      await panel.getByText("Legg til fra neste uke").tap();
+      await coach.getByLabel("Navn på økta").fill("Rygg");
+      await coach.getByLabel("Øvelse", {exact:true}).fill("Roing");
+      const save = coach.getByText("Lagre fra neste uke");
+      await save.tap();
+      for (const kg of [12, 16]) {
+        await panel.getByRole("link", {name:/Rygg/}).tap();
+        await coach.getByLabel("Endre Roing").tap();
+        const weight = coach.getByLabel("Vekt", {exact:true});
+        if (kg === 16) expect(await weight.inputValue()).toBe("12 kg");
+        await weight.fill(kg + " kg");
+        await coach.getByLabel("Sett × reps").fill("4 × 8");
+        await save.tap();
+        await panel.waitFor();
+        expect(await others.allTextContents()).toEqual(before);
+      }
+      const page = await phone(participant);
+      await page.getByText(/^Neste uke ·/).tap();
+      await page.locator("summary").filter({hasText:"Rygg"}).tap();
+      await page.getByText("Roing · 4 × 8 · 16 kg").waitFor();
+      await fits(page);
+      await page.close();
+      await coach.close();
+    });
   });
 }
