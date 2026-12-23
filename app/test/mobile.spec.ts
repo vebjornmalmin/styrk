@@ -34,6 +34,41 @@ for (const engine of [chromium, webkit]) {
       await page.close();
     });
 
+    it("defers a new build on resume until the workout is saved", async () => {
+      const page = await phone(participant, "block");
+      const start = page.getByRole("link", { name: /Start økta|Fortsett økta/ });
+      await start.waitFor();
+      const resume = async () => {
+        const response = page.waitForResponse("**/api/me");
+        await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+        await (await response).finished();
+      };
+      await page.evaluate(() => performance.mark("original"));
+      await resume();
+      await start.tap();
+      await page.getByRole("button", { name: "Fullfør økt" }).waitFor();
+      await page.route("**/api/me", async route => {
+        const response = await route.fetch();
+        await route.fulfill({ response, json: { ...await response.json(), build: "next" } });
+      });
+      await resume();
+      await page.waitForTimeout(250);
+      expect(await page.evaluate(() => performance.getEntriesByName("original").length)).toBe(1);
+      await page.getByLabel("Tilbake").tap();
+      await start.waitFor();
+      await resume();
+      await page.waitForTimeout(250);
+      expect(await page.evaluate(() => performance.getEntriesByName("original").length)).toBe(1);
+      await start.tap();
+      await page.route("**/api/completions", route => route.fulfill({ json: { leveledUp: false } }));
+      await page.getByRole("button", { name: "Fullfør økt" }).tap();
+      await page.getByText("Angre fullføring").waitFor();
+      await page.waitForEvent("load", { timeout: 10000 });
+      await start.waitFor();
+      expect(await page.evaluate(() => performance.getEntriesByName("original").length)).toBe(0);
+      await page.close();
+    });
+
     it("filters the roster without changing the weekly total", async () => {
       const page = await phone("Liv");
       const filter = page.getByLabel("Vis deltakere");

@@ -1,3 +1,4 @@
+import { BUILD } from "./generated/assets";
 import type { Env, User } from "./env";
 import { addDays, osloToday, weekNumber, weekStart } from "./week";
 import { isAllowedPushEndpoint, sendPush } from "./push";
@@ -306,7 +307,7 @@ route("GET", "/me", "user", async (c) => {
     "SELECT COUNT(*) AS n FROM notifications WHERE user_id = ? AND read_at IS NULL",
     c.user!.id,
   ))!.n;
-  return { status: "ok", user: c.user, unread, vapidKey: c.env.VAPID_PUBLIC_KEY || null };
+  return { status: "ok", build: BUILD, user: c.user, unread, vapidKey: c.env.VAPID_PUBLIC_KEY || null };
 });
 
 route("POST", "/me/name", "user", async (c) => {

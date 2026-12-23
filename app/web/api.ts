@@ -2,8 +2,10 @@ import type { Home } from "./performer";
 import { osloToday, weekStart } from "../worker/week";
 
 export class ApiError extends Error {
-  constructor(public status: number, message: string) {
+  declare status: number;
+  constructor(status: number, message: string) {
     super(message);
+    this.status = status;
   }
 }
 

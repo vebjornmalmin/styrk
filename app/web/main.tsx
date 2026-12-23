@@ -2,7 +2,7 @@ import { useWorkout } from "./workout";
 import { render } from "preact";
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import "./style.css";
-import { api, ApiError, savedWorkout, SavedWorkout, transient, screens } from "./api";
+import { api, ApiError, positions, savedWorkout, SavedWorkout, transient, screens } from "./api";
 import { errorText, Icon, Loading, Nav, NavItem, Toaster } from "./ui";
 import { Inbox, refreshPush, registerServiceWorker } from "./notify";
 import { LevelUp, PerformerHome, PerformerProgress, PerformerSession } from "./performer";
@@ -21,6 +21,7 @@ function SignIn({ code, onDone }: {code?: string; onDone: () => void}) {
 interface Me {
   status: "ok" | "login";
   user?: { id: number; name: string; roles: string[] };
+  build?: string;
   unread?: number;
   vapidKey?: string | null;
 }
@@ -48,9 +49,11 @@ function App() {
   const [filter, setFilter] = useState("all");
   const workout = useWorkout(me?.user?.roles.includes("performer") ? me.user.id : offline?.userId);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (event?: Event) => {
     try {
       const m = await api.get<Me>("/me");
+      // Ignore the initial version check to prevent reload loops on stale networks.
+      if (!event) delete m.build;
       setOffline(null);
       setMe(m);
       setError(null);
@@ -69,14 +72,25 @@ function App() {
   useEffect(() => {
     load();
     registerServiceWorker();
-    const onVisible = () => navigator.onLine && !document.hidden && load();
+    const onVisible = (event: Event) => navigator.onLine && !document.hidden && load(event);
     document.addEventListener("visibilitychange", onVisible);
-    window.addEventListener("online", load);
+    window.addEventListener("online", onVisible);
     return () => {
       document.removeEventListener("visibilitychange", onVisible);
-      window.removeEventListener("online", load);
+      window.removeEventListener("online", onVisible);
     };
   }, [load]);
+
+  // Only reload on a safe landing screen. Recheck after navigation and sync,
+  // including the undo window after finishing a workout.
+  useEffect(() => {
+    if (!me?.build || me.build === "__BUILD__" || document.hidden || !navigator.onLine) return;
+    if (workout.changes || location.pathname !== "/" || !/^#\/[pia]?$/.test(location.hash || "#/")) return;
+    const plan = savedWorkout();
+    if (plan && [plan.session, ...plan.others].some(s => !s.completedAt &&
+      (positions(plan.userId, plan.week).rows[s.id] || s.exercises.some(e => e.done)))) return;
+    location.reload();
+  }, [me, hash, workout.changes]);
 
   const updateUnread = useCallback((unread: number) => {
     setMe((current) => current && current.unread !== unread ? { ...current, unread } : current);
