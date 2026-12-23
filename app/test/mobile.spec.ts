@@ -73,6 +73,7 @@ for (const engine of [chromium, webkit]) {
       const page = await phone("Liv");
       const filter = page.getByLabel("Vis deltakere");
       const total = await page.locator("section.teal span").first().innerText();
+      const initialCount = await page.locator("a.card").count();
       await filter.selectOption("setup");
       const cards = page.locator("a.card");
       expect(await cards.count()).toBeGreaterThan(0);
@@ -85,7 +86,7 @@ for (const engine of [chromium, webkit]) {
       await filter.waitFor();
       expect(await filter.inputValue()).toBe("pending");
       await filter.selectOption("all");
-      expect(await cards.count()).toBe(4);
+      expect(await cards.count()).toBe(initialCount);
       await fits(page);
       await page.close();
     });
@@ -623,6 +624,31 @@ for (const engine of [chromium, webkit]) {
       await page.getByText("Roing · 4 × 8 · 16 kg").waitFor();
       await fits(page);
       await page.close();
+      await coach.close();
+    });
+
+    it("saves a plan before creating any invitation", async () => {
+      const coach = await phone("Liv");
+      const name = "Nora " + engine.name();
+      const links: string[] = [];
+      coach.on("request", req => {
+        if (req.method() === "POST" && /invites|login-link/.test(req.url())) links.push(req.url());
+      });
+      await coach.getByRole("link", {name:"Legg til",exact:true}).tap();
+      await coach.getByLabel("Hva heter personen?").fill(name);
+      await coach.getByText("Planlegg uten å invitere").tap();
+      await coach.getByLabel("Øvelse", {exact:true}).fill("Utfall");
+      await coach.getByText("Lagre", {exact:true}).tap();
+      await coach.getByRole("link", {name:new RegExp(name + ".*Under planlegging")}).tap();
+      await coach.getByText("Legg til økt", {exact:true}).waitFor();
+      await coach.reload();
+      const invite = coach.getByText("Lag invitasjonslenke", {exact:true});
+      await invite.waitFor();
+      expect(links).toHaveLength(0);
+      await invite.tap();
+      await coach.getByText("Lenken er klar").waitFor();
+      expect(links).toHaveLength(1);
+      await fits(coach);
       await coach.close();
     });
   });

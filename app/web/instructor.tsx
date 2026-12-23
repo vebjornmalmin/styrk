@@ -4,6 +4,7 @@ import { ExerciseField, ExtraHistory, type Extra, errorText, Failed, Header, Ico
 import { InstallCard, PushCard } from "./notify";
 
 interface OverviewPerformer {
+  planning:boolean;
   unanswered: number;
   planned: number;
   finished: number;
@@ -27,7 +28,7 @@ export function Overview({ vapidKey, scroll, filter, setFilter }: { filter: stri
   }, [!!data, scroll]);
   if (error) return <Failed error={error} retry={reload} />;
   if (!data) return <Loading />;
-  const active = data.performers.filter((p) => !p.needsSetup);
+  const active = data.performers.filter((p) => !p.needsSetup && !p.planning);
   const done = active.filter((p) => p.doneThisWeek).length;
   const total = active.length;
   const groups: Record<string, [string, OverviewPerformer[]]> = {
@@ -58,7 +59,7 @@ export function Overview({ vapidKey, scroll, filter, setFilter }: { filter: stri
       ) : (
         <section class="card teal stack">
           <h2 style={{ fontSize: "1.375rem" }}>Velkommen!</h2>
-          <p>Start med å invitere den første deltakeren. Du får en lenke du kan sende på SMS.</p>
+          <p>Lag en plan nå og inviter når du er klar.</p>
         </section>
       )}
 
@@ -73,13 +74,13 @@ export function Overview({ vapidKey, scroll, filter, setFilter }: { filter: stri
             <span class="avatar" style={p.doneThisWeek ? {} : { background: "var(--paper)" }}>{initial(p.name)}</span>
             <div class="grow">
               <p style={{ fontFamily: "var(--slab)", fontSize: "1.25rem" }}>{p.name}</p>
-              {!p.needsSetup && <p class="muted small">{p.planned > 1 && `${p.finished}/${p.planned} økter · `}{uker(p.streak)} på rad · nivå {p.level}</p>}
+              {!p.planning && !p.needsSetup && <p class="muted small">{p.planned > 1 && `${p.finished}/${p.planned} økter · `}{uker(p.streak)} på rad · nivå {p.level}</p>}
             </div>
             <Icon.next />
           </div>
           {p.needsSetup ? (
             <div class="card flat dashed small" style={{ padding: "8px 12px", fontWeight: 600 }}>Sett opp ukens økt for {p.name}</div>
-          ) : p.completion ? (
+          ) : p.planning ? <strong>Under planlegging</strong> : p.completion ? (
             <div class="row" style={{ background: p.unanswered ? "var(--tomato)" : "var(--teal)", color: "var(--card)", border: "2px solid var(--ink)", borderRadius: "10px", padding: "8px 12px", fontWeight: 600 }}>
               <Icon.check size={18} />
               <span class="grow">{p.unanswered ? `${p.unanswered} ${p.unanswered === 1 ? "økt" : "økter"} uten reaksjon` : "Gjort " + when(p.completion.at)}</span>
@@ -92,7 +93,7 @@ export function Overview({ vapidKey, scroll, filter, setFilter }: { filter: stri
 
       <div class="grid2">
         <a class="btn dashed" href="#/i/message" style={{ fontSize: "1rem" }}><Icon.chat /> Melding</a>
-        <a class="btn dashed" href="#/i/invite" style={{ fontSize: "1rem" }}><Icon.plus /> Inviter</a>
+        <a class="btn dashed" href="#/i/invite" style={{ fontSize: "1rem" }}><Icon.plus /> Legg til</a>
       </div>
       <PushCard vapidKey={vapidKey} text="Få beskjed når noen har trent." />
       <InstallCard />
@@ -101,6 +102,7 @@ export function Overview({ vapidKey, scroll, filter, setFilter }: { filter: stri
 }
 
 interface Detail {
+  planning:boolean;
   goal: {revision:number; target:number|null; weeks:number; cumulative:number};
   nextWeek: string;
   upcoming: {id: number; name: string; day: number; changed: number}[];
@@ -163,9 +165,9 @@ export function PerformerDetail({ id, meId }: { id: string; meId: number }) {
 
   return (
     <div class="screen">
-      <Header title={d.name} back="#/i" sub={`Nivå ${d.stats.level} · ${uker(d.stats.streak)} på rad`} />
+      <Header title={d.name} back="#/i" sub={d.planning ? "Under planlegging" : `Nivå ${d.stats.level} · ${uker(d.stats.streak)} på rad`} />
 
-      <div class="card flat row" style={{ padding: "8px 12px" }}>
+      {d.planning ? <NewPhoneLink userId={d.id} name={d.name} plan /> : <div class="card flat row" style={{ padding: "8px 12px" }}>
         <div class="row" style={{ gap: 0 }} aria-hidden="true">
           <span class="avatar sm" style={{ fontFamily: "var(--sans)", fontSize: "0.75rem", fontWeight: 700 }}>Du</span>
           {others.map((o) => <span class="avatar sm teal" style={{ marginLeft: "-8px" }}>{initial(o.name)}</span>)}
@@ -173,7 +175,7 @@ export function PerformerDetail({ id, meId }: { id: string; meId: number }) {
         <p class="small">
           Følges opp av deg{others.length ? <> og <strong>{others.map((o) => o.name).join(", ")}</strong></> : ""}
         </p>
-      </div>
+      </div>}
 
       <section class="card teal stack" style={{ gap: "6px" }}>
         <p class="label">Denne uka</p>
@@ -266,10 +268,10 @@ export function PerformerDetail({ id, meId }: { id: string; meId: number }) {
       <ExtraHistory rows={d.extras} />
       {d.sessions.length < 7 && d.exerciseCount > 0 && <a class="btn dashed" href={`#/i/p/${id}/edit?session=new`}><Icon.plus /> Legg til økt</a>}
       <div class={multi ? "stack" : "grid2"} style={{ marginTop: "auto" }}>
-        <a class="btn yellow" href={`#/i/message?to=${d.id}`} style={{ fontSize: "1rem" }}><Icon.chat /> Send melding</a>
+        {!d.planning && <a class="btn yellow" href={`#/i/message?to=${d.id}`} style={{ fontSize: "1rem" }}><Icon.chat /> Send melding</a>}
         {!multi && <a class="btn" href={`#/i/p/${d.id}/edit`} style={{ fontSize: "1rem" }}><Icon.pencil /> Endre økta</a>}
       </div>
-      <NewPhoneLink userId={d.id} name={d.name} />
+      {!d.planning && <NewPhoneLink userId={d.id} name={d.name} />}
     </div>
   );
 }
@@ -724,9 +726,9 @@ export function ShareLink({ title, url, hours, message }: { title: string; url: 
     <section class="card teal stack">
       <p class="label">Lenken er klar</p>
       <p style={{ fontFamily: "var(--slab)", fontSize: "1.1875rem" }}>{title}</p>
-      <p style={{ padding: "10px 12px", borderRadius: "8px", background: "var(--teal-dark)", fontFamily: "ui-monospace, Menlo, monospace", fontSize: "0.875rem", wordBreak: "break-all" }}>{url}</p>
+      <p class="small" style={{ wordBreak: "break-all" }}>{url}</p>
       <p class="muted">Gjelder i {hours} timer og kan bare brukes én gang.</p>
-      <div style={{ display: "grid", gridTemplateColumns: "2fr 1fr", gap: "8px" }}>
+      <div class="row">
         <button class="btn yellow" onClick={share}><Icon.share /> Del lenken</button>
         <button class="btn on-teal" onClick={copy}>Kopier</button>
       </div>
@@ -735,22 +737,22 @@ export function ShareLink({ title, url, hours, message }: { title: string; url: 
 }
 
 /** For a new phone or a lost passkey: a one-time link that adds a login to an existing person. */
-export function NewPhoneLink({ userId, name }: { userId: number; name: string }) {
+export function NewPhoneLink({ userId, name, plan }: { userId: number; name: string; plan?:boolean }) {
   const [link, setLink] = useState<{ url: string; hours: number } | null>(null);
   const [busy, setBusy] = useState(false);
   if (link)
     return (
       <ShareLink
-        title={`Ny innlogging for ${name}`}
+        title={name}
         url={link.url}
         hours={link.hours}
-        message={`Hei ${name}! Åpne denne lenken på telefonen din for å logge inn i Styrk igjen: ${link.url}`}
+        message={`Hei ${name}! Åpne Styrk på telefonen din: ${link.url}`}
       />
     );
   const make = async () => {
     setBusy(true);
     try {
-      setLink(await api.post<{ url: string; hours: number }>(`/users/${userId}/login-link`));
+      setLink(await api.post<{ url: string; hours: number }>(`/users/${userId}/login-link${plan ? "?plan" : ""}`));
     } catch (e) {
       toast(errorText(e));
     } finally {
@@ -759,7 +761,7 @@ export function NewPhoneLink({ userId, name }: { userId: number; name: string })
   };
   return (
     <button class="btn ghost" style={{ fontSize: "0.9375rem" }} onClick={make} disabled={busy}>
-      Ny telefon? Lag innloggingslenke
+      {plan ? "Lag invitasjonslenke" : "Ny telefon? Lag innloggingslenke"}
     </button>
   );
 }
@@ -772,10 +774,15 @@ export function InviteScreen({ roles, back }: { roles: { id: string; label: stri
   const [busy, setBusy] = useState(false);
   const current = roles.find((r) => r.id === role)!;
 
-  const create = async () => {
+  const create = async (plan = false) => {
     if (!name.trim()) return toast("Skriv inn navnet");
     setBusy(true);
     try {
+      if (plan) {
+        const p = await api.post<{id:number}>("/instructor/plans", {name});
+        location.replace("#/i/p/" + p.id + "/edit");
+        return;
+      }
       const r = await api.post<{ url: string; hours: number }>("/invites", { role, name });
       setCreated({ url: r.url, name, role, hours: r.hours });
       setName("");
@@ -813,7 +820,8 @@ export function InviteScreen({ roles, back }: { roles: { id: string; label: stri
         <label for="navn">Hva heter personen?</label>
         <input id="navn" class="input" maxLength={60} value={name} onInput={(e) => setName((e.target as HTMLInputElement).value)} />
       </div>
-      <button class="btn primary block" onClick={create} disabled={busy}>Lag invitasjonslenke</button>
+      {role === "performer" && <button class="btn" onClick={() => create(true)} disabled={busy}>Planlegg uten å invitere</button>}
+      <button class="btn primary block" onClick={() => create()} disabled={busy}>Lag invitasjonslenke</button>
 
       {created && (
         <ShareLink
@@ -847,6 +855,6 @@ export function InviteScreen({ roles, back }: { roles: { id: string; label: stri
 }
 
 export const INSTRUCTOR_INVITE_ROLES = [
-  { id: "performer", label: "Deltaker", help: "En deltaker får ukens økt, påminnelser og meldingene dine. De lager innloggingen selv når de åpner lenken på telefonen, uten e-post eller passord." },
-  { id: "coinstructor", label: "Koinstruktør", help: "En koinstruktør følger opp de samme deltakerne som deg: ser oversikten, får varsler, reagerer, sender meldinger og kan endre økta." },
+  { id: "performer", label: "Deltaker", help: "Lag planen først, eller inviter nå." },
+  { id: "coinstructor", label: "Koinstruktør", help: "Kan se og endre planene til deltakerne dine." },
 ];

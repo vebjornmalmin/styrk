@@ -560,6 +560,34 @@ it("counts a choice of sessions, keeps prior goals and awards levels across a br
   expect((await finish(home.others[0].id,"2027-01-11T13:00:00Z")).data.leveledUp).toBeNull();
 });
 
+it("prepares sessions without a link and claims the same plan at registration", async () => {
+  const before = (await admin.get("/invites")).data;
+  const {id} = (await admin.post("/instructor/plans", {name:"Mia"})).data;
+  expect(id).toBeTruthy();
+  const link = "/users/" + id + "/login-link";
+  expect((await other.post(link+"?plan")).status).toBe(403);
+  expect((await admin.post(link)).status).toBe(409);
+  for (const revision of [0,1]) {
+    expect((await admin.put("/programs/"+id, {revision, sessionId:revision ? "new" : undefined,
+      sessionName:"Styrke "+revision, suggestedWeekday:revision, weeksPerLevel:4,
+      exercises:[{name:"Roing",weight:"8 kg"}]})).status).toBe(200);
+  }
+  expect((await admin.get("/invites")).data).toEqual(before);
+  const detail = async () => (await admin.get("/instructor/performers/"+id)).data;
+  expect((await detail()).planning).toBe(true);
+  expect((await admin.post("/messages", {to:[id], text:"Hei"})).status).toBe(400);
+  expect((await admin.get("/instructor/people")).data.performers.some((p:any) => p.id === id)).toBe(false);
+  const old = (await admin.post(link+"?plan")).data;
+  const fresh = (await admin.post(link+"?plan")).data;
+  const person = new Person();
+  expect((await person.join(old.code,"Mia")).status).toBe(410);
+  expect((await person.join(fresh.code,"Mie")).status).toBe(200);
+  expect(person.id).toBe(id);
+  expect(await detail()).toMatchObject({planning:false,name:"Mie"});
+  expect((await person.get("/performer/home")).data.next).toHaveLength(2);
+  expect((await admin.post(link+"?plan")).status).toBe(409);
+});
+
 describe("admin", () => {
   it("lists users for admins only and cannot remove itself", async () => {
     expect((await kari.get("/admin/users")).status).toBe(403);

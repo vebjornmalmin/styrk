@@ -349,6 +349,22 @@ const ROLE_WORD: Record<string, string> = {
   login: "ny innlogging",
 };
 
+route("POST", "/instructor/plans", "instructor", async c => {
+  const name = text((await body<{name:string}>(c)).name, 60, "Navn");
+  const group = await myGroupId(c);
+  const handle = randomId(32);
+  const db = c.env.DB;
+  const [user] = await db.batch<{id:number}>([
+    db.prepare("INSERT INTO users(name,webauthn_id,planning) VALUES (?,?,1) RETURNING id").bind(name, handle),
+    db.prepare("INSERT INTO user_roles SELECT id,'performer' FROM users WHERE webauthn_id=?").bind(handle),
+    db.prepare("INSERT INTO group_members SELECT ?,id,'performer' FROM users WHERE webauthn_id=?").bind(group,handle),
+    db.prepare("INSERT INTO programs(group_id,performer_id) SELECT ?,id FROM users WHERE webauthn_id=?").bind(group,handle),
+    db.prepare(`INSERT INTO sessions(program_id,name,suggested_weekday)
+      SELECT p.id,'Ukens økt',1 FROM programs p JOIN users u ON u.id=p.performer_id WHERE u.webauthn_id=?`).bind(handle),
+  ]);
+  return {id:user.results[0].id};
+});
+
 route("POST", "/invites", "user", async (c) => {
   const { role, name } = await body<{ role: string; name: string }>(c);
   const roles = c.user!.roles;
@@ -449,7 +465,8 @@ route("GET", "/invites/check/:code", "public", async (c) => {
 // anybody; instructors for the performers they follow.
 route("POST", "/users/:id/login-link", "user", async (c) => {
   const id = int(c.params[0], "Bruker");
-  if (!c.user!.roles.includes("admin")) await requireManages(c, id);
+  const plan = c.url.searchParams.has("plan");
+  if (plan || !c.user!.roles.includes("admin")) await requireManages(c, id);
   const target = await first<{ name: string }>(c, "SELECT name FROM users WHERE id = ?", id);
   if (!target) throw new HttpError(404, "Fant ikke brukeren");
   const code = newCode();
@@ -458,13 +475,15 @@ route("POST", "/users/:id/login-link", "user", async (c) => {
   const row = await first<{ id: number }>(
     c,
     `INSERT INTO invitations (code_hash, role, name, for_user, invited_by, expires_at)
-     VALUES (?, 'login', ?, ?, ?, ?) RETURNING id`,
+     SELECT ?, ?, name, id, ?, ? FROM users WHERE id=? AND planning=? RETURNING id`,
     await hashCode(code),
-    target.name,
-    id,
+    plan ? "performer" : "login",
     c.user!.id,
     expires,
+    id,
+    Number(plan),
   );
+  if (!row) throw new HttpError(409, "Hent deltakerlisten på nytt");
   return { id: row!.id, code, url: `${c.url.origin}/invite/${code}`, expiresAt: expires, hours };
 });
 
@@ -573,7 +592,24 @@ route("POST", "/auth/register/verify", "public", async (c) => {
   const inv = await first<any>(c, `${INVITE_SQL} WHERE i.id = ?`, ch.invitation_id);
   const reason = inviteProblem(inv, c.now);
   if (reason) throw new HttpError(410, `${reason} Be om en ny lenke.`);
-  const n = inv.for_user ? "" : text(name ?? inv.name, 60, "Navn");
+  const plan = inv.for_user && inv.role === "performer";
+  const n = inv.for_user && !plan ? "" : text(name ?? inv.name, 60, "Navn");
+  if (plan) {
+    // Claim the link and activate the prepared profile in one transaction.
+    const db = c.env.DB;
+    const [claim] = await db.batch([
+      db.prepare(`UPDATE invitations SET used_at=?,used_by=for_user WHERE id=? AND used_at IS NULL
+        AND revoked_at IS NULL AND EXISTS (SELECT 1 FROM users WHERE id=for_user AND planning=1)`)
+        .bind(c.now.toISOString(), inv.id),
+      db.prepare(`INSERT INTO credentials(id,user_id,public_key,counter,transports)
+        SELECT ?,?,?,?,? WHERE changes()=1`).bind(info.credential.id, inv.for_user, info.credential.publicKey,
+          info.credential.counter, (info.credential.transports ?? []).join(",")),
+      db.prepare("UPDATE users SET name=?,planning=0 WHERE id=? AND changes()=1").bind(n, inv.for_user),
+    ]);
+    if (!claim.meta.changes) throw new HttpError(410, "Lenken er ikke lenger gyldig.");
+    await notifyJoined(c, inv, inv.for_user, n);
+    return loginResponse(c, inv.for_user, {role:inv.role});
+  }
   const claimed = await run(
     c,
     "UPDATE invitations SET used_at = ? WHERE id = ? AND used_at IS NULL AND revoked_at IS NULL",
@@ -700,6 +736,11 @@ async function joinFromInvite(c: Ctx, inv: any, userId: number, name: string) {
     await run(c, "INSERT INTO sessions (program_id, name, suggested_weekday) VALUES (?, 'Ukens økt', 1)", p!.id);
   }
 
+  await notifyJoined(c, inv, userId, name);
+}
+
+async function notifyJoined(c: Ctx, inv: {invited_by:number|null; role:string}, userId:number, name:string) {
+  const role = inv.role;
   if (inv.invited_by) {
     await notify(c.env, c.exec, [inv.invited_by], {
       kind: "invite",
@@ -909,7 +950,7 @@ route("GET", "/performer/progress", "performer", async (c) => {
 
 // ---------------------------------------------------------------- instructor
 
-const roster = `SELECT DISTINCT u.id, u.name FROM group_members gi
+const roster = `SELECT DISTINCT u.id, u.name, u.planning FROM group_members gi
   JOIN group_members gp ON gp.group_id = gi.group_id AND gp.kind = 'performer'
   JOIN users u ON u.id = gp.user_id
   WHERE gi.user_id = ?1 AND gi.kind = 'instructor'`;
@@ -917,13 +958,14 @@ const hasExercises = (week: string) => `EXISTS (SELECT 1 FROM exercises e JOIN s
   JOIN programs pr ON pr.id = s.program_id WHERE pr.performer_id = p.id AND ${active(week)})`;
 
 route("GET", "/instructor/people", "instructor", async (c) => ({
-  performers: await all(c, `SELECT p.*, ${hasExercises(weekStart(c.now))} AS ready FROM (${roster}) p ORDER BY p.name`, c.user!.id),
+  performers: await all(c, `SELECT p.id,p.name, ${hasExercises(weekStart(c.now))} AS ready FROM (${roster}) p WHERE p.planning=0 ORDER BY p.name`, c.user!.id),
 }));
 
 route("GET", "/instructor/overview", "instructor", async (c) => {
   const w = weekStart(c.now);
   const instructor = c.user!.id;
   type PersonRow = {
+    planning:number;
     id: number; name: string; ready: number; level: number; completionId: number | null;
     completed_at: string; photo_id: number | null; reactions: number; unanswered: number; planned: number; finished: number;
   };
@@ -948,7 +990,7 @@ route("GET", "/instructor/overview", "instructor", async (c) => {
   const completed = new Set(weeks.results.map((r) => r.performer_id + "/" + r.week_start));
   const out = people.results.map((p) => {
     return {
-      id: p.id, name: p.name, level: p.level, planned: p.planned, finished: p.finished, unanswered: p.unanswered, needsSetup: !p.ready,
+      planning:!!p.planning, id: p.id, name: p.name, level: p.level, planned: p.planned, finished: p.finished, unanswered: p.unanswered, needsSetup: !p.ready,
       ...weeklyProgress(w, (week) => completed.has(p.id + "/" + week)),
       completion: p.completionId ? { id: p.completionId, at: p.completed_at, photoId: p.photo_id, reactions: p.reactions } : null,
     };
@@ -959,7 +1001,7 @@ route("GET", "/instructor/overview", "instructor", async (c) => {
 route("GET", "/instructor/performers/:id", "instructor", async (c) => {
   const pid = int(c.params[0], "Deltaker");
   await requireManages(c, pid);
-  const u = await first<{ id: number; name: string }>(c, "SELECT id, name FROM users WHERE id = ?", pid);
+  const u = await first<{ id: number; name: string; planning:number }>(c, "SELECT id, name, planning FROM users WHERE id = ?", pid);
   const stats = await statsFor(c, pid);
   const comps = await all<any>(
     c,
@@ -999,6 +1041,7 @@ route("GET", "/instructor/performers/:id", "instructor", async (c) => {
   return {
     id: u!.id,
     name: u!.name,
+    planning: !!u!.planning,
     stats,
     history, nextWeek, upcoming, goal: await goalFor(c, pid, nextWeek),
     instructors: await instructorsOf(c, pid),
@@ -1182,7 +1225,7 @@ route("PUT", "/programs/:id", "instructor", async (c) => {
     throw error;
   }
 
-  if (future) return { ok: true };
+  if (future || await first(c, "SELECT 1 FROM users WHERE id=? AND planning=1", pid)) return { ok: true };
   // The waiting screen promises a notification when the session is ready.
   const firstTime = session.exercises.length === 0;
   await notify(c.env, c.exec, [pid], {
@@ -1223,6 +1266,8 @@ route("POST", "/messages", "instructor", async (c) => {
   if (!Array.isArray(b.to) || !b.to.length || b.to.length > 50) throw new HttpError(400, "Velg minst én mottaker");
   const to = [...new Set(b.to.map((x: unknown) => int(x, "Mottaker")))] as number[];
   for (const id of to) await requireManages(c, id);
+  if (await first(c, "SELECT 1 FROM users WHERE planning=1 AND id IN (SELECT value FROM json_each(?))", JSON.stringify(to)))
+    throw new HttpError(400, "Deltakeren har ikke blitt med ennå");
   const t = text(b.text, 1000, "Meldingen");
   const photo = await ownPhoto(c, b.photoId);
   const m = await first<{ id: number }>(
@@ -1253,7 +1298,7 @@ route("GET", "/admin/users", "admin", async (c) => {
     `SELECT u.id, u.name, u.created_at, GROUP_CONCAT(r.role) AS roles,
        (SELECT COUNT(*) FROM credentials k WHERE k.user_id = u.id) AS passkeys,
        (SELECT MAX(last_seen_at) FROM auth_sessions a WHERE a.user_id = u.id) AS last_seen
-     FROM users u LEFT JOIN user_roles r ON r.user_id = u.id GROUP BY u.id ORDER BY u.name`,
+     FROM users u LEFT JOIN user_roles r ON r.user_id = u.id WHERE u.planning=0 GROUP BY u.id ORDER BY u.name`,
   );
   return users.map((u) => ({ ...u, roles: u.roles ? String(u.roles).split(",") : [] }));
 });
@@ -1374,7 +1419,7 @@ export async function sendReminders(env: Env, now: Date) {
   const performers = await env.DB.prepare(
     `SELECT DISTINCT p.performer_id AS id
      FROM programs p JOIN sessions s ON s.program_id = p.id
-     WHERE ${active(w)} AND (s.suggested_weekday = ? OR ? = 6)
+     WHERE NOT EXISTS (SELECT 1 FROM users WHERE id=p.performer_id AND planning=1) AND ${active(w)} AND (s.suggested_weekday = ? OR ? = 6)
        AND NOT EXISTS (SELECT 1 FROM reached_weeks r WHERE r.performer_id=p.performer_id AND r.week_start=?)
        AND EXISTS (SELECT 1 FROM exercises e WHERE e.session_id = s.id)
        AND NOT EXISTS (SELECT 1 FROM completions c WHERE c.session_id = s.id
